@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.log
+*.out
+*.err
+bar.png
+icon_test.png
+*.cmd
+t.py
+scr.py
+selftest.py
+st.*
+t.*
+scr.*
+claudebar.log

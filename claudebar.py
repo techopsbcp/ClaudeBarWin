@@ -1,0 +1,1512 @@
+"""ClaudeBar for Windows: Claude and ChatGPT usage in the system tray, Windows 11 flyout style.
+
+Left-click the tray icon for the flyout; right-click for the menu. The flyout has a tab per
+provider, the tray digits follow the provider picked in the menu (persisted), and each provider
+can keep multiple CLI-authenticated accounts selected from the account row in the flyout.
+UI language is Romanian or English (persisted, defaults to the Windows display language).
+Pace logic mirrors CodexBar's UsagePace.swift (steipete/CodexBar): expected = elapsed/window,
+delta = actual - expected, stage thresholds 2/6/12, ETA = remaining / (actual/elapsed).
+Credentials: ~/.claude/.credentials.json (own login, refreshed here and written back atomically)
+and ~/.codex/auth.json (read-only: the Codex CLI owns that file and refreshes it itself).
+Network: api.anthropic.com, platform.claude.com (token refresh), status.claude.com,
+chatgpt.com/backend-api/wham/usage.
+"""
+import ctypes
+import ctypes.wintypes
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import urllib.error
+import urllib.request
+import uuid
+import winreg
+from datetime import datetime, timezone
+
+import pystray
+from PIL import Image, ImageDraw, ImageFont
+
+CRED = os.path.join(os.path.expanduser("~"), ".claude", ".credentials.json")
+USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+SUMMARY_URL = "https://status.claude.com/api/v2/summary.json"
+POLL_SECONDS = 60
+WINDOWS = [  # key, label key, window minutes (CodexBar: 300 session, 10080 weekly)
+    ("five_hour", "session", 300),
+    ("seven_day", "week", 10080),
+    ("seven_day_sonnet", "week_sonnet", 10080),
+    ("seven_day_opus", "week_opus", 10080),
+]
+CLAUDE_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile"
+CODEX_AUTH = os.path.join(os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex"),
+                          "auth.json")
+CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+APP_NAME = "ClaudeBarWin"
+LANGS = ("ro", "en")
+
+# Graphite ramp (unslop tokens); Claude orange and ChatGPT green as the two brand accents
+PANEL = CARD = "#19191b"
+BORDER = "#2a2a2c"
+FG, SEC, MUTED = "#ededed", "#a1a1a6", "#85858b"
+TRACK, ACCENT = "#2f2f33", "#d97757"
+OK, WARN, ORANGE, BAD = "#4cc38a", "#d9a441", "#e08a3c", "#e5484d"
+GPT = "#10a37f"
+PROVIDERS = [("claude", "Claude", ACCENT), ("codex", "ChatGPT", GPT)]
+PROVIDER_CATALOG = [
+    ("codex", "ChatGPT", "chatgpt", GPT, True),
+    ("claude", "Claude", "claude", ACCENT, True),
+    ("gemini", "Gemini", "gemini", "#8ab4f8", False),
+    ("github-copilot", "GitHub Copilot", "github-copilot", "#ffffff", False),
+    ("cursor", "Cursor", "cursor", "#ffffff", False),
+    ("windsurf", "Windsurf", "windsurf", "#53d6a5", False),
+    ("perplexity", "Perplexity", "perplexity", "#20b8a9", False),
+    ("grok", "Grok", "grok", "#ffffff", False),
+    ("deepseek", "DeepSeek", "deepseek", "#4d6bfe", False),
+    ("mistral", "Mistral", "mistral", "#fa520f", False),
+    ("openrouter", "OpenRouter", "openrouter", "#c8ff00", False),
+    ("microsoft-copilot", "Microsoft Copilot", "microsoft-copilot", "#35a8f4", False),
+    ("amazon-q", "Amazon Q", "amazon-q", "#ff9900", False),
+    ("cohere", "Cohere", "cohere", "#39594d", False),
+    ("ollama", "Ollama", "ollama", "#ffffff", False),
+]
+PROVIDER_LOGOS = {key: logo for key, _name, logo, _color, _supported in PROVIDER_CATALOG}
+FONT = "Segoe UI Variable Text"
+DISPLAY = "Segoe UI Variable Display"
+ICONFONT = "Segoe Fluent Icons"
+
+# tray digits: colour = pace stage
+STAGE_COLOR = {"onTrack": OK, "slightlyBehind": OK, "behind": OK, "farBehind": OK,
+               "slightlyAhead": WARN, "ahead": ORANGE, "farAhead": BAD}
+# flyout: only the delta text carries colour, and only when it means something
+STAGE_TEXT = {"onTrack": SEC, "slightlyBehind": OK, "behind": OK, "farBehind": OK,
+              "slightlyAhead": WARN, "ahead": BAD, "farAhead": BAD}
+
+def default_lang():
+    try:
+        if (ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF) == 0x18:
+            return "ro"
+    except Exception:
+        pass
+    return "en"
+
+
+state = {
+    "providers": {key: {"rows": [], "error": None, "plan": "", "account": "", "path": ""}
+                  for key, _n, _c in PROVIDERS},
+    "enabled": {key: True for key, _n, _c in PROVIDERS},
+    "accounts": {key: [] for key, _n, _c in PROVIDERS},
+    "selected": {key: "" for key, _n, _c in PROVIDERS},
+    "labels": {key: {} for key, _n, _c in PROVIDERS},
+    "updated": None, "tray": "claude", "lang": default_lang(),
+}
+lock = threading.RLock()
+ui_queue = queue.Queue()
+SETTINGS = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME, "settings.json")
+
+STRINGS = {
+    "ro": {
+        "session": "Sesiune", "week": "Săptămână",
+        "week_sonnet": "Săptămână · Sonnet", "week_opus": "Săptămână · Opus",
+        "day": "zi", "days": "zile",
+        "days_short": ["Lun", "Mar", "Mie", "Joi", "Vin", "Sâm", "Dum"],
+        "on_pace": "În ritm", "deficit": "%d%% deficit", "spare": "%d%% rezervă",
+        "lasts": "Ajunge până la reset", "runs_now": "Se epuizează acum",
+        "runs_in": "Se epuizează în %s", "resets_in": "reset în %s", "resets_at": "reset %s",
+        "expected": "ritm așteptat %d%%", "no_data": "Fără date încă",
+        "updated": "Actualizat %s", "error": "eroare",
+        "err_api": "Eroare API %s",
+        "err_claude_auth": "Autentificare lipsă. Rulează: claude auth login --claudeai",
+        "err_claude_token": "Autentificare expirată. Rulează: claude auth login --claudeai",
+        "err_codex_auth": "Autentificare ChatGPT lipsă. Rulează: codex login",
+        "err_codex_token": "Token ChatGPT expirat. Rulează: codex login",
+        "err_conn": "Fără conexiune (%s)", "err_no_response": "Fără răspuns",
+        "menu.open": "Deschide", "menu.refresh": "Reîmprospătează",
+        "menu.tray": "În bară: %s", "menu.pin": "Fixează în bara de activități",
+        "menu.autostart": "Pornește cu Windows", "menu.quit": "Ieșire",
+        "menu.lang": "Limbă", "menu.add_account": "Autentifică alt cont...",
+        "menu.remove_account": "Elimină contul",
+        "menu.providers": "Provideri și autentificare...",
+        "setup.title": "Configurare ClaudeBar", "setup.heading": "Bine ai venit la ClaudeBar",
+        "setup.description": "Activează un provider disponibil și autentifică-te. Urmează și alte integrări.",
+        "setup.providers": "Provideri", "setup.language": "Limbă",
+        "setup.signin_claude": "Autentificare Claude...", "setup.signin_codex": "Autentificare ChatGPT...",
+        "setup.refresh": "Verifică autentificarea", "setup.done": "Gata",
+        "setup.cancel": "Anulează", "setup.launching": "Se deschide terminalul de autentificare...",
+        "setup.cli_missing": "Nu am găsit %s. Instalează CLI-ul și repornește aplicația.",
+        "setup.enabled": "Activ", "setup.initial_note": "Cotele ChatGPT sunt citite prin Codex CLI; login-ul în browser/cookies nu este folosit.",
+        "setup.enable_one": "Activează cel puțin un provider.", "setup.checking": "Se verifică autentificarea...",
+        "setup.account_added": "Contul %s a fost adăugat și selectat.",
+        "setup.login_cancelled": "Autentificarea a fost anulată sau nu a creat un cont.",
+        "setup.coming_soon": "În pregătire · %d provideri",
+    },
+    "en": {
+        "session": "Session", "week": "Week",
+        "week_sonnet": "Week · Sonnet", "week_opus": "Week · Opus",
+        "day": "day", "days": "days",
+        "days_short": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+        "on_pace": "On pace", "deficit": "%d%% over", "spare": "%d%% spare",
+        "lasts": "Lasts until reset", "runs_now": "Runs out now",
+        "runs_in": "Runs out in %s", "resets_in": "resets in %s", "resets_at": "reset %s",
+        "expected": "expected pace %d%%", "no_data": "No data yet",
+        "updated": "Updated %s", "error": "error",
+        "err_api": "API error %s",
+        "err_claude_auth": "Not signed in. Run: claude auth login --claudeai",
+        "err_claude_token": "Session expired. Run: claude auth login --claudeai",
+        "err_codex_auth": "ChatGPT not signed in. Run: codex login",
+        "err_codex_token": "ChatGPT token expired. Run: codex login",
+        "err_conn": "No connection (%s)", "err_no_response": "No response",
+        "menu.open": "Open", "menu.refresh": "Refresh",
+        "menu.tray": "Tray: %s", "menu.pin": "Pin to taskbar",
+        "menu.autostart": "Start with Windows", "menu.quit": "Quit",
+        "menu.lang": "Language", "menu.add_account": "Sign in to another account...",
+        "menu.remove_account": "Remove account",
+        "menu.providers": "Providers & sign-in...",
+        "setup.title": "ClaudeBar setup", "setup.heading": "Welcome to ClaudeBar",
+        "setup.description": "Enable a supported provider and sign in. More provider integrations are on the way.",
+        "setup.providers": "Providers", "setup.language": "Language",
+        "setup.signin_claude": "Sign in to Claude...", "setup.signin_codex": "Sign in to ChatGPT...",
+        "setup.refresh": "Check sign-in", "setup.done": "Done",
+        "setup.cancel": "Cancel", "setup.launching": "Opening the sign-in terminal...",
+        "setup.cli_missing": "Could not find %s. Install the CLI and restart the app.",
+        "setup.enabled": "Enabled", "setup.initial_note": "ChatGPT quota uses Codex CLI sign-in; browser cookies are not used.",
+        "setup.enable_one": "Enable at least one provider.", "setup.checking": "Checking sign-in...",
+        "setup.account_added": "Signed in and selected %s.",
+        "setup.login_cancelled": "Sign-in was cancelled or did not create an account.",
+        "setup.coming_soon": "Coming soon · %d providers",
+    },
+}
+
+
+def t(key, *args):
+    table = STRINGS.get(state.get("lang"), STRINGS["en"])
+    s = table.get(key, STRINGS["en"].get(key, key))
+    return s % args if args else s
+
+
+def default_path(key):
+    return CRED if key == "claude" else CODEX_AUTH
+
+
+def new_account_home(key):
+    root = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME,
+                        "accounts", key, uuid.uuid4().hex[:12])
+    os.makedirs(root, exist_ok=False)
+    return root
+
+
+def account_path_for_home(key, home):
+    return os.path.join(home, ".credentials.json" if key == "claude" else "auth.json")
+
+
+def load_settings():
+    try:
+        with open(SETTINGS, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_settings():
+    try:
+        with lock:
+            data = {"tray": state["tray"], "lang": state["lang"], "enabled": state["enabled"],
+                    "accounts": state["accounts"], "selected": state["selected"],
+                    "labels": state["labels"], "setup_complete": state.get("setup_complete", False)}
+            os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
+            tmp = SETTINGS + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, SETTINGS)
+    except Exception:
+        pass
+
+
+def init_settings():
+    s = load_settings()
+    if s.get("lang") in LANGS:
+        state["lang"] = s["lang"]
+    if s.get("tray") in state["providers"]:
+        state["tray"] = s["tray"]
+    enabled = s.get("enabled") if isinstance(s.get("enabled"), dict) else {}
+    for key in state["providers"]:
+        if isinstance(enabled.get(key), bool):
+            state["enabled"][key] = enabled[key]
+    if not any(state["enabled"].values()):
+        state["enabled"]["claude"] = True
+    if not state["enabled"].get(state["tray"]):
+        state["tray"] = next(k for k in state["providers"] if state["enabled"][k])
+    state["setup_complete"] = s.get("setup_complete", False) is True
+    accounts = s.get("accounts") if isinstance(s.get("accounts"), dict) else {}
+    selected = s.get("selected") if isinstance(s.get("selected"), dict) else {}
+    labels = s.get("labels") if isinstance(s.get("labels"), dict) else {}
+    for key in state["providers"]:
+        paths = accounts.get(key)
+        paths = [p for p in paths if isinstance(p, str) and p] if isinstance(paths, list) else []
+        if not paths:
+            paths = [default_path(key)]
+        state["accounts"][key] = list(dict.fromkeys(paths))
+        choice = selected.get(key)
+        state["selected"][key] = choice if choice in state["accounts"][key] else state["accounts"][key][0]
+        lab = labels.get(key) if isinstance(labels.get(key), dict) else {}
+        state["labels"][key] = {k: v for k, v in lab.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+init_settings()
+
+
+# ---------------- API ----------------
+def http_json(url, headers=None, data=None):
+    req = urllib.request.Request(url, headers=headers or {}, data=data)
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read().decode())
+
+
+def load_creds(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_creds(full, path):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(full, f)
+    os.replace(tmp, path)
+
+
+def refresh_token(full, path):
+    c = full["claudeAiOauth"]
+    body = json.dumps({"grant_type": "refresh_token", "refresh_token": c["refreshToken"],
+                       "client_id": CLIENT_ID}).encode()
+    r = http_json(TOKEN_URL, {"Content-Type": "application/json", "User-Agent": "claude-code/2.0"}, body)
+    c["accessToken"] = r["access_token"]
+    if r.get("refresh_token"):
+        c["refreshToken"] = r["refresh_token"]
+    c["expiresAt"] = int((time.time() + int(r.get("expires_in", 28800))) * 1000)
+    save_creds(full, path)
+    return c["accessToken"]
+
+
+def get_token(path, force=False):
+    full = load_creds(path)
+    c = full["claudeAiOauth"]
+    if force or c.get("expiresAt", 0) / 1000 < time.time() + 300:
+        return refresh_token(full, path)
+    return c["accessToken"]
+
+
+def fetch_usage(path):
+    for attempt in (0, 1):
+        token = get_token(path, force=attempt == 1)
+        try:
+            return http_json(USAGE_URL, {"Authorization": "Bearer " + token,
+                                         "anthropic-beta": "oauth-2025-04-20",
+                                         "User-Agent": "claude-code/2.0"})
+        except urllib.error.HTTPError as e:
+            if e.code != 401 or attempt == 1:
+                raise
+
+
+def fetch_claude_profile(path):
+    token = get_token(path)
+    return http_json(CLAUDE_PROFILE_URL, {"Authorization": "Bearer " + token,
+                                          "anthropic-beta": "oauth-2025-04-20",
+                                          "User-Agent": "claude-code/2.0"})
+
+
+def fetch_codex_usage(path):
+    """ChatGPT plan limits, as the Codex client reads them. auth.json stays read-only (the CLI owns it)."""
+    with open(path, encoding="utf-8") as f:
+        auth = json.load(f)
+    tokens = auth.get("tokens") or {}
+    token = tokens.get("access_token")
+    if not token:
+        raise KeyError("access_token")
+    headers = {"Authorization": "Bearer " + token, "Accept": "application/json",
+               "User-Agent": "codex-cli/0.0.0"}
+    if tokens.get("account_id"):
+        headers["ChatGPT-Account-Id"] = tokens["account_id"]
+    return http_json(CODEX_USAGE_URL, headers)
+
+
+# ---------------- pace (port of CodexBar UsagePace.weekly) ----------------
+def stage_for(delta):
+    a = abs(delta)
+    if a <= 2:
+        return "onTrack"
+    if a <= 6:
+        return "slightlyAhead" if delta >= 0 else "slightlyBehind"
+    if a <= 12:
+        return "ahead" if delta >= 0 else "behind"
+    return "farAhead" if delta >= 0 else "farBehind"
+
+
+def compute_pace(used, time_until_reset, minutes):
+    duration = minutes * 60.0
+    if time_until_reset <= 0 or time_until_reset > duration:
+        return None
+    elapsed = min(max(duration - time_until_reset, 0.0), duration)
+    expected = min(max(elapsed / duration * 100, 0.0), 100.0)
+    actual = min(max(used, 0.0), 100.0)
+    if elapsed == 0 and actual > 0:
+        return None
+    delta = actual - expected
+    eta, lasts = None, False
+    if actual >= 100:
+        eta = 0.0
+    elif elapsed > 0 and actual > 0:
+        candidate = (100 - actual) / (actual / elapsed)
+        if candidate >= time_until_reset:
+            lasts = True
+        else:
+            eta = candidate
+    elif elapsed > 0 and actual == 0:
+        lasts = True
+    return {"expected": expected, "delta": delta, "stage": stage_for(delta), "eta": eta, "lasts": lasts}
+
+
+def parse_ts(s):
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def fmt_td(sec):
+    sec = max(0, int(sec))
+    d, r = divmod(sec, 86400)
+    h, r = divmod(r, 3600)
+    m = r // 60
+    if d:
+        return "%d %s %dh" % (d, t("day") if d == 1 else t("days"), h)
+    if h:
+        return "%dh %dm" % (h, m)
+    return "%dm" % m
+
+
+def pace_text(p):
+    if p is None:
+        return "", None
+    n = int(round(abs(p["delta"])))
+    if n == 0 or p["stage"] == "onTrack":
+        left = t("on_pace")
+    elif p["delta"] > 0:
+        left = t("deficit", n)
+    else:
+        left = t("spare", n)
+    if p["lasts"]:
+        right = t("lasts")
+    elif p["eta"] is not None:
+        right = t("runs_now") if p["eta"] < 60 else t("runs_in", fmt_td(p["eta"]))
+    else:
+        right = None
+    return left, right
+
+
+def window_label(seconds, slot):
+    """Language-independent label descriptor from limit_window_seconds (18000 = 5h, 604800 = week)."""
+    if not seconds:
+        return ("key", "session" if slot == "primary_window" else "week")
+    if abs(seconds - 18000) < 60:
+        return ("key", "session")
+    if abs(seconds - 604800) < 60:
+        return ("key", "week")
+    return ("dur", seconds)
+
+
+def duration_label(seconds):
+    if seconds >= 86400 and seconds % 86400 == 0:
+        n = seconds // 86400
+        return "%d %s" % (n, t("day") if n == 1 else t("days"))
+    if seconds >= 3600 and seconds % 3600 == 0:
+        return "%dh" % (seconds // 3600)
+    return "%dm" % max(1, seconds // 60)
+
+
+def row_label(r):
+    lab = r.get("label")
+    if isinstance(lab, tuple):
+        return t(lab[1]) if lab[0] == "key" else duration_label(lab[1])
+    return lab or ""
+
+
+PLAN_NAMES = {"free": "Free", "go": "Go", "plus": "Plus", "pro": "Pro", "prolite": "Pro Lite",
+              "team": "Team", "business": "Business", "enterprise": "Enterprise",
+              "education": "Education", "edu": "Edu", "guest": "Guest", "k12": "K12",
+              "quorum": "Quorum"}
+
+
+def tier_multiplier(tier):
+    tier = (tier or "").lower()
+    if "max_" in tier:
+        mult = tier.split("max_", 1)[1].split("x", 1)[0]
+        if mult.isdigit():
+            return mult
+    return ""
+
+
+def claude_plan(path):
+    """Fallback plan from the OAuth credentials, e.g. Max 5x (rateLimitTier default_claude_max_5x)."""
+    try:
+        c = load_creds(path)["claudeAiOauth"]
+    except Exception:
+        return ""
+    sub = (c.get("subscriptionType") or "").lower()
+    name = {"free": "Free", "pro": "Pro", "max": "Max", "team": "Team",
+            "enterprise": "Enterprise"}.get(sub, sub.capitalize())
+    mult = tier_multiplier(c.get("rateLimitTier"))
+    return name + (" " + mult + "x" if mult else "")
+
+
+_provider_logo_cache = {}
+
+
+def provider_logo(key, size):
+    """Load a bundled provider brand mark, scaled once for the dark tray UI."""
+    logo = PROVIDER_LOGOS.get(key, key)
+    cache_key = (logo, size)
+    if cache_key not in _provider_logo_cache:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "providers", logo + ".png")
+        try:
+            image = Image.open(path).convert("RGBA")
+            image.thumbnail((size, size), Image.Resampling.LANCZOS)
+            canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+            canvas.alpha_composite(image, ((size - image.width) // 2, (size - image.height) // 2))
+        except Exception:
+            canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        _provider_logo_cache[cache_key] = canvas
+    return _provider_logo_cache[cache_key].copy()
+
+
+def plan_from_profile(profile, fallback=""):
+    account = profile.get("account") or {}
+    org = profile.get("organization") or {}
+    tier = org.get("rate_limit_tier") or ""
+    if account.get("has_claude_max") or "max" in tier or org.get("organization_type") == "claude_max":
+        name = "Max"
+    elif account.get("has_claude_pro") or org.get("organization_type") == "claude_pro":
+        name = "Pro"
+    else:
+        name = fallback
+    mult = tier_multiplier(tier)
+    if name == "Max" and mult:
+        name += " " + mult + "x"
+    return name
+
+
+def poll_claude(path):
+    data = fetch_usage(path)
+    now = datetime.now(timezone.utc)
+    rows = []
+    for key, label, minutes in WINDOWS:
+        w = data.get(key)
+        if not isinstance(w, dict) or w.get("utilization") is None:
+            continue
+        used = float(w["utilization"])
+        left = pace = None
+        if w.get("resets_at"):
+            left = (parse_ts(w["resets_at"]) - now).total_seconds()
+            pace = compute_pace(used, left, minutes)
+            if key == "five_hour" and pace and pace["expected"] < 3:
+                pace = None  # CodexBar: session pace hidden in the first 3%
+        rows.append({"label": ("key", label), "used": used, "left": left, "pace": pace,
+                     "resets_at": parse_ts(w["resets_at"]) if w.get("resets_at") else None})
+    email, plan = state["labels"]["claude"].get(path, ""), claude_plan(path)
+    try:
+        profile = fetch_claude_profile(path)
+        email = (profile.get("account") or {}).get("email") or email
+        plan = plan_from_profile(profile, plan)
+    except Exception:
+        pass
+    return rows, plan, email
+
+
+def poll_codex(path):
+    data = fetch_codex_usage(path)
+    now = datetime.now(timezone.utc)
+    rows = []
+    rate = data.get("rate_limit") or {}
+    for slot in ("primary_window", "secondary_window"):
+        w = rate.get(slot)
+        if not isinstance(w, dict) or w.get("used_percent") is None:
+            continue
+        used = float(w["used_percent"])
+        seconds = int(w.get("limit_window_seconds") or 0)
+        minutes = seconds / 60.0 if seconds else (300.0 if slot == "primary_window" else 10080.0)
+        left = pace = None
+        resets_at = None
+        if w.get("reset_at"):
+            resets_at = datetime.fromtimestamp(float(w["reset_at"]), timezone.utc)
+            left = (resets_at - now).total_seconds()
+            pace = compute_pace(used, left, minutes)
+        rows.append({"label": window_label(seconds, slot), "used": used, "left": left, "pace": pace,
+                     "resets_at": resets_at})
+    plan = (data.get("plan_type") or "").lower()
+    return rows, PLAN_NAMES.get(plan, plan.capitalize()), data.get("email") or ""
+
+
+def provider_error(key, e):
+    if isinstance(e, urllib.error.HTTPError):
+        if key == "codex" and e.code in (401, 403):
+            return ("err_codex_token",)
+        if key == "claude" and e.code == 401:
+            return ("err_claude_token",)
+        return ("err_api", e.code)
+    if isinstance(e, (KeyError, FileNotFoundError)):
+        return ("err_codex_auth",) if key == "codex" else ("err_claude_auth",)
+    return ("err_conn", type(e).__name__)
+
+
+def error_text(err):
+    if not err:
+        return ""
+    if isinstance(err, str):
+        return err
+    return t(err[0], *err[1:])
+
+
+def refresh():
+    """Poll both selected accounts in parallel so one slow API does not hold up the other."""
+    result = {}
+    paths = {key: state["selected"][key] for key in state["providers"] if state["enabled"][key]}
+
+    def work(key, fn, path):
+        try:
+            result[key] = (fn(path), None, path)
+        except Exception as e:
+            result[key] = (None, provider_error(key, e), path)
+
+    threads = {key: threading.Thread(target=work, args=(key, fn, paths[key]), daemon=True)
+               for key, fn in (("claude", poll_claude), ("codex", poll_codex)) if key in paths}
+    for th in threads.values():
+        th.start()
+    for th in threads.values():
+        th.join(25)
+    relabel = False
+    with lock:
+        for key in threads:
+            payload, err, path = result.get(key, (None, ("err_no_response",), paths[key]))
+            p = state["providers"][key]
+            if path != state["selected"][key]:
+                continue  # account changed while this request was in flight
+            if err is None:
+                p["rows"], p["plan"], p["account"] = payload
+                p["path"] = path
+                email = payload[2]
+                if email and state["labels"][key].get(path) != email:
+                    state["labels"][key][path] = email
+                    relabel = True
+            p["error"] = err
+        for key in state["providers"]:
+            if not state["enabled"][key]:
+                reset_provider(key, state["selected"][key])
+        state["updated"] = datetime.now()
+    if relabel:
+        save_settings()
+
+
+def tray_key():
+    """Provider shown in the tray; falls back to any provider that has data."""
+    key = state["tray"]
+    if state["enabled"][key] and state["providers"][key]["rows"]:
+        return key
+    for k, _n, _c in PROVIDERS:
+        if state["enabled"][k] and state["providers"][k]["rows"]:
+            return k
+    return next((k for k, _n, _c in PROVIDERS if state["enabled"][k]), key)
+
+
+def make_icon():
+    with lock:
+        p = state["providers"][tray_key()]
+        r0 = p["rows"][0] if p["rows"] else None
+        pct = r0["used"] if r0 else None
+        stage = r0["pace"]["stage"] if r0 and r0["pace"] else None
+    # digits only, as large as the tray allows; colour = pace stage
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    if pct is None:
+        col, txt = "#9a9a9a", "?"
+    else:
+        col = BAD if pct >= 90 else STAGE_COLOR.get(stage, ACCENT)
+        txt = "%d" % round(pct)
+    size = {1: 64, 2: 58, 3: 44}.get(len(txt), 44)
+    try:
+        font = ImageFont.truetype("segoeuib.ttf", size)
+    except Exception:
+        font = ImageFont.truetype("arialbd.ttf", size)
+    d.text((32, 34), txt, fill=col, font=font, anchor="mm", stroke_width=1, stroke_fill="#101010")
+    return img
+
+
+def tooltip():
+    with lock:
+        parts = []
+        for key, name, _c in PROVIDERS:
+            p = state["providers"][key]
+            if p["rows"]:
+                parts.append("%s %.0f%%" % (name, p["rows"][0]["used"]))
+            elif p["error"]:
+                parts.append("%s: %s" % (name, t("error")))
+        rows = state["providers"][tray_key()]["rows"]
+        left = rows[0]["left"] if rows else None
+    text = " · ".join(parts) if parts else "ClaudeBar"
+    if left is not None:
+        text += " · reset %s" % fmt_td(left)
+    return "ClaudeBar — " + text
+
+
+# ---------------- Windows 11 flyout ----------------
+def dwm_style(hwnd):
+    try:
+        dwm = ctypes.windll.dwmapi
+        v = ctypes.c_int(2)  # DWMWCP_ROUND
+        dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(v), 4)
+        dark = ctypes.c_int(1)
+        dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), 4)
+        border = ctypes.c_int(0x002C2A2A)  # COLORREF BGR
+        dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(border), 4)
+    except Exception:
+        pass
+
+
+def rounded_bar(cv, w, h, frac, fill):
+    cv.create_rectangle(0, 0, w, h, fill=TRACK, outline="")
+    if frac > 0:
+        cv.create_rectangle(0, 0, max(2, w * min(frac, 1)), h, fill=fill, outline="")
+
+
+def _grab_foreground(w):
+    u = ctypes.windll.user32
+    hwnd = u.GetParent(w.winfo_id()) or w.winfo_id()
+    fg = u.GetForegroundWindow()
+    me = ctypes.windll.kernel32.GetCurrentThreadId()
+    other = u.GetWindowThreadProcessId(fg, None) if fg else 0
+    if other and other != me:
+        u.AttachThreadInput(other, me, True)
+    u.SetForegroundWindow(hwnd)
+    if other and other != me:
+        u.AttachThreadInput(other, me, False)
+    w.focus_force()
+
+
+def _dismiss_overflow():
+    """Close the tray overflow panel (the ^ popup) if it is open, as native flyouts do."""
+    u = ctypes.windll.user32
+    h = u.FindWindowW("TopLevelWindowForOverflowXamlIsland", None)
+    if h and (u.GetForegroundWindow() == h or u.IsWindowVisible(h)):
+        if u.GetForegroundWindow() == h:
+            u.keybd_event(0x1B, 0, 0, 0)
+            u.keybd_event(0x1B, 0, 2, 0)
+            time.sleep(0.15)
+
+
+class _GTI(ctypes.Structure):
+    _fields_ = [("cbSize", ctypes.c_uint32), ("flags", ctypes.c_uint32),
+                ("hwndActive", ctypes.c_void_p), ("hwndFocus", ctypes.c_void_p),
+                ("hwndCapture", ctypes.c_void_p), ("hwndMenuOwner", ctypes.c_void_p),
+                ("hwndMoveSize", ctypes.c_void_p), ("hwndCaret", ctypes.c_void_p),
+                ("rcCaret", ctypes.c_int32 * 4)]
+
+
+class Popup:
+    W = 360
+
+    def __init__(self, root, ctx_menu):
+        self.root, self.win, self.hidden_at, self.ctx_menu = root, None, 0.0, ctx_menu
+        self._shown_at = 0.0
+        self.pinned = False
+        self.view = state["tray"]
+
+    def toggle(self):
+        if self.win is not None:
+            self.hide()
+        elif time.time() - self.hidden_at > 0.35:
+            self.show()
+
+    def hide(self, force=True):
+        w = self.win
+        if w is None or (self.pinned and not force):
+            return
+        self.win = None  # state flips at once; the window fades out on its own
+        self.hidden_at = time.time()
+        self._anim(w, closing=True)
+
+    def _anim(self, w, closing, step=0, steps=11):
+        try:
+            k = (step + 1) / steps
+            k = 1 - (1 - k) ** 3  # ease-out
+            a = (1 - k) if closing else k
+            off = int(8 * (k if closing else 1 - k))
+            w.attributes("-alpha", max(0.0, min(1.0, a)))
+            w.geometry("+%d+%d" % (self.pos[0], self.pos[1] + off))
+            if step + 1 < steps:
+                w.after(16, lambda: self._anim(w, closing, step + 1, steps))
+            elif closing:
+                w.destroy()
+        except tk.TclError:
+            pass
+
+    def show(self):
+        _dismiss_overflow()
+        w = tk.Toplevel(self.root)
+        self.win = w
+        w.overrideredirect(True)
+        w.attributes("-topmost", True)
+        w.attributes("-alpha", 0.0)
+        w.configure(bg=PANEL)
+        w.bind("<FocusOut>", lambda e: self.root.after(200, self._maybe_hide))
+        w.bind("<Escape>", lambda e: self.hide(force=False))
+        self.build()
+        self.place()
+        w.update_idletasks()
+        dwm_style(ctypes.windll.user32.GetParent(w.winfo_id()) or w.winfo_id())
+        _grab_foreground(w)
+        self._had_fg = False
+        self._shown_at = time.time()
+        self._was_down = bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+        self._anim(w, closing=False)
+        self.root.after(40, self._watch_click)
+
+    def _watch_click(self):
+        """Close when focus leaves, a native menu opens, or a click lands outside. Pinned: never."""
+        w = self.win
+        if w is None:
+            return
+        try:
+            if not self.pinned and not getattr(self, "menu_open", False) \
+                    and time.time() - self._shown_at > 0.6 and self._should_close(w):
+                self.hide()
+                return
+            u = ctypes.windll.user32
+            self._was_down = bool(u.GetAsyncKeyState(0x01) & 0x8000) or bool(u.GetAsyncKeyState(0x02) & 0x8000)
+        except tk.TclError:
+            return
+        except Exception:
+            import traceback
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "claudebar.log"), "a") as lf:
+                lf.write(traceback.format_exc() + "\n")
+        self.root.after(30, self._watch_click)
+
+    def _should_close(self, w):
+        u = ctypes.windll.user32
+        hwnd = u.GetParent(w.winfo_id()) or w.winfo_id()
+        fg = u.GetForegroundWindow()
+        if fg != hwnd:
+            return True  # taskbar, tray, another app or a menu owns the foreground
+        gi = _GTI()
+        gi.cbSize = ctypes.sizeof(_GTI)
+        tid = u.GetWindowThreadProcessId(fg, None)
+        if tid and u.GetGUIThreadInfo(tid, ctypes.byref(gi)) and (gi.flags & 0x4):
+            return True
+        down = bool(u.GetAsyncKeyState(0x01) & 0x8000) or bool(u.GetAsyncKeyState(0x02) & 0x8000)
+        if down and not self._was_down:
+            pt = ctypes.wintypes.POINT()
+            u.GetCursorPos(ctypes.byref(pt))
+            rc = ctypes.wintypes.RECT()
+            u.GetWindowRect(hwnd, ctypes.byref(rc))
+            return not (rc.left <= pt.x <= rc.right and rc.top <= pt.y <= rc.bottom)
+        return False
+
+    def _maybe_hide(self):
+        if self.win is not None and self.win.focus_displayof() is None and not getattr(self, "menu_open", False):
+            self.hide(force=False)
+
+    def place(self):
+        w = self.win
+        w.update_idletasks()
+        h = w.winfo_reqheight()
+        rect = ctypes.wintypes.RECT()
+        ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0)
+        self.pos = (rect.right - self.W - 12, rect.bottom - h - 12)
+        w.geometry("%dx%d+%d+%d" % (self.W, h, self.pos[0], self.pos[1]))
+
+    def redraw(self):
+        if self.win is not None:
+            for c in self.win.winfo_children():
+                c.destroy()
+            self.build()
+            self.place()
+
+    def set_view(self, key):
+        if self.view != key:
+            self.view = key
+            self.redraw()
+
+    def tab(self, parent, key, name, color, selected, prov):
+        from PIL import ImageTk
+        box = tk.Frame(parent, bg=PANEL)
+        box.pack(side="left", padx=(0, 18))
+        row = tk.Frame(box, bg=PANEL)
+        row.pack()
+        logo = ImageTk.PhotoImage(provider_logo(key, 18))
+        self._tab_images[key] = logo
+        logo_lbl = tk.Label(row, image=logo, bg=PANEL)
+        logo_lbl.pack(side="left", padx=(0, 6))
+        name_lbl = tk.Label(row, text=name, bg=PANEL, fg=FG if selected else SEC,
+                            font=(FONT, 10, "bold" if selected else "normal"))
+        name_lbl.pack(side="left")
+        used = prov["rows"][0]["used"] if prov["rows"] else None
+        pct_lbl = tk.Label(row, text=("  %.0f%%" % used) if used is not None else "",
+                           bg=PANEL, fg=SEC if selected else MUTED, font=(FONT, 9))
+        pct_lbl.pack(side="left")
+        tk.Frame(box, bg=color if selected else PANEL, height=2).pack(fill="x", pady=(5, 0))
+        for x in (box, row, logo_lbl, name_lbl, pct_lbl):
+            x.bind("<Button-1>", lambda e, k=key: self.set_view(k))
+            x.configure(cursor="hand2")
+
+    def build(self):
+        with lock:
+            up = state["updated"]
+            view = self.view if state["enabled"].get(self.view) else next(
+                (k for k, _n, _c in PROVIDERS if state["enabled"][k]), self.view)
+            self.view = view
+            provs = {k: {"rows": list(p["rows"]), "error": p["error"], "plan": p["plan"],
+                         "account": p["account"], "path": p["path"] or state["selected"][k]}
+                     for k, p in state["providers"].items()}
+        w = self.win
+        inner = self.W - 40
+        body = tk.Frame(w, bg=PANEL)
+        body.pack(fill="both", expand=True, padx=20, pady=(16, 0))
+        tabs = tk.Frame(body, bg=PANEL)
+        tabs.pack(fill="x")
+        self._tab_images = {}
+        color = ACCENT
+        for key, name, brand in PROVIDERS:
+            if not state["enabled"][key]:
+                continue
+            self.tab(tabs, key, name, brand, key == view, provs[key])
+            if key == view:
+                color = brand
+        p = provs[view]
+        acct = tk.Frame(body, bg=PANEL)
+        acct.pack(fill="x", pady=(7, 0))
+        acct_txt = tk.Label(acct, text=shorten(account_label(view, p["path"])) + "  ▾", bg=PANEL, fg=SEC,
+                            font=(FONT, 9), cursor="hand2")
+        acct_txt.pack(side="left")
+        acct_txt.bind("<Button-1>", lambda e, k=view: self.open_account_menu(e, k))
+        if p["plan"]:
+            tk.Label(acct, text=p["plan"], bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="right")
+        for i, r in enumerate(p["rows"]):
+            self.block(body, r, inner, primary=(i == 0), color=color)
+        if not p["rows"] and not p["error"]:
+            tk.Label(body, text=t("no_data"), bg=PANEL, fg=MUTED,
+                     font=(FONT, 9)).pack(anchor="w", pady=(20, 0))
+        if p["error"]:
+            tk.Label(body, text=error_text(p["error"]), bg=PANEL, fg=WARN, font=(FONT, 9), wraplength=inner,
+                     justify="left").pack(fill="x", pady=(16, 0))
+        tk.Frame(body, bg=PANEL, height=20).pack()
+        tk.Frame(w, bg=BORDER, height=1).pack(fill="x")
+        foot = tk.Frame(w, bg=PANEL)
+        foot.pack(fill="x", padx=20, pady=12)
+        tk.Label(foot, text=t("updated", up.strftime("%H:%M") if up else "--:--"), bg=PANEL, fg=MUTED,
+                 font=(FONT, 9)).pack(side="left")
+        gear = tk.Label(foot, text="\ue713", bg=PANEL, fg=SEC, font=(ICONFONT, 11), cursor="hand2")
+        gear.pack(side="right")
+        gear.bind("<Button-1>", self.open_menu)
+        refr = tk.Label(foot, text="\ue72c", bg=PANEL, fg=SEC, font=(ICONFONT, 11), cursor="hand2")
+        refr.pack(side="right", padx=16)
+        refr.bind("<Button-1>", lambda e: threading.Thread(target=do_refresh, daemon=True).start())
+
+    def toggle_pin(self, event=None):
+        self.pinned = not self.pinned
+        self._had_fg = False
+        self.redraw()
+
+    def open_menu(self, event):
+        self.menu_open = True
+        fill_ctx(self.ctx_menu)
+        try:
+            self.ctx_menu.tk_popup(event.x_root, event.y_root - 70)
+        finally:
+            self.ctx_menu.grab_release()
+            self.menu_open = False
+
+    def open_account_menu(self, event, key):
+        self.menu_open = True
+        menu = tk.Menu(self.win, tearoff=0)
+        with lock:
+            paths = list(state["accounts"][key])
+            selected = state["selected"][key]
+        for path in paths:
+            menu.add_command(label=("● " if path == selected else "    ") + shorten(account_label(key, path)),
+                             command=lambda p=path, k=key: select_account(k, p))
+        menu.add_separator()
+        menu.add_command(label="    " + t("menu.add_account"), command=lambda k=key: add_account(k))
+        if len(paths) > 1:
+            menu.add_command(label="    " + t("menu.remove_account"), command=lambda k=key: remove_account(k))
+        try:
+            menu.tk_popup(event.x_root, event.y_root + 6)
+        finally:
+            menu.grab_release()
+            self.menu_open = False
+
+    def block(self, parent, r, inner, primary, color=ACCENT):
+        p = r["pace"]
+        fill = BAD if r["used"] >= 90 else color
+        f = tk.Frame(parent, bg=PANEL)
+        f.pack(fill="x", pady=(24 if primary else 16, 0))
+        left_txt, right_txt = pace_text(p)
+        dcol = STAGE_TEXT[p["stage"]] if p else SEC
+        local = r["resets_at"].astimezone() if r["resets_at"] else None
+        zi = t("days_short")[local.weekday()] if local else ""
+        when = "%s %s" % (zi, local.strftime("%H:%M")) if local else ""
+        top = tk.Frame(f, bg=PANEL)
+        top.pack(fill="x")
+        tk.Label(top, text=row_label(r), bg=PANEL, fg=SEC, font=(FONT, 9)).pack(side="left")
+        if primary:
+            tk.Label(top, text=t("resets_in", fmt_td(r["left"])) if r["left"] is not None else "",
+                     bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="right")
+            fig = tk.Frame(f, bg=PANEL)
+            fig.pack(fill="x", pady=(4, 0))
+            tk.Label(fig, text="%.0f%%" % r["used"], bg=PANEL, fg=FG, font=(DISPLAY, 22)).pack(side="left")
+            if left_txt:
+                tk.Label(fig, text=left_txt, bg=PANEL, fg=dcol, font=(FONT, 10)).pack(side="right", pady=(10, 0))
+            bar_h, pad = 8, (8, 0)
+        else:
+            tk.Label(top, text="%.0f%%" % r["used"], bg=PANEL, fg=FG, font=(FONT, 10)).pack(side="right")
+            bar_h, pad = 4, (8, 0)
+        cv = tk.Canvas(f, width=inner, height=bar_h + 8, bg=PANEL, highlightthickness=0)
+        cv.pack(pady=pad)
+        cv.create_rectangle(0, 4, inner, 4 + bar_h, fill=TRACK, outline="")
+        if r["used"] > 0:
+            cv.create_rectangle(0, 4, max(2, inner * min(r["used"], 100) / 100), 4 + bar_h, fill=fill, outline="")
+        if p:
+            x = min(max(inner * p["expected"] / 100, 1), inner - 1)
+            cv.create_line(x, 0, x, bar_h + 8, fill=FG, width=2)
+        meta = tk.Frame(f, bg=PANEL)
+        meta.pack(fill="x", pady=(4, 0))
+        if primary:
+            if right_txt:
+                tk.Label(meta, text=right_txt, bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="left")
+            if p:
+                tk.Label(meta, text=t("expected", round(p["expected"])), bg=PANEL, fg=MUTED,
+                         font=(FONT, 9)).pack(side="right")
+        else:
+            if left_txt:
+                tk.Label(meta, text=left_txt, bg=PANEL, fg=dcol, font=(FONT, 9)).pack(side="left")
+            if r["left"] is not None:
+                tk.Label(meta, text=t("resets_at", when), bg=PANEL, fg=MUTED,
+                         font=(FONT, 9)).pack(side="right")
+
+
+# ---------------- autostart / tray ----------------
+def autostart_cmd():
+    exe = sys.executable.replace("python.exe", "pythonw.exe")
+    return '"%s" "%s"' % (exe, os.path.abspath(__file__))
+
+
+def autostart_on():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, APP_NAME)
+            return True
+    except OSError:
+        return False
+
+
+def toggle_autostart(*_):
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if autostart_on():
+            winreg.DeleteValue(k, APP_NAME)
+        else:
+            winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, autostart_cmd())
+    refresh_menu()
+
+
+icon_ref = {}
+popup_ref = {}
+setup_ref = {}
+
+
+def do_refresh():
+    refresh()
+    ic = icon_ref.get("icon")
+    if ic:
+        ic.icon = make_icon()
+        ic.title = tooltip()
+    ui_queue.put("redraw")
+
+
+def refresh_menu():
+    ic = icon_ref.get("icon")
+    if ic:
+        try:
+            ic.update_menu()
+        except Exception:
+            pass
+
+
+def set_tray(key):
+    """Pick the provider whose percent drives the tray digits (persisted)."""
+    if key not in state["providers"] or not state["enabled"][key]:
+        return
+    state["tray"] = key
+    save_settings()
+    ic = icon_ref.get("icon")
+    if ic:
+        ic.icon = make_icon()
+        ic.title = tooltip()
+    refresh_menu()
+    p = popup_ref.get("popup")
+    if p:
+        p.view = key
+        ui_queue.put("redraw")
+
+
+def set_lang(lang):
+    if lang not in LANGS:
+        return
+    state["lang"] = lang
+    save_settings()
+    ic = icon_ref.get("icon")
+    if ic:
+        ic.icon = make_icon()
+        ic.title = tooltip()
+    refresh_menu()
+    ui_queue.put("redraw")
+
+
+def shorten(s, n=38):
+    return s if len(s) <= n else s[:n - 1] + "…"
+
+
+def account_label(key, path):
+    if not path:
+        return ""
+    p = state["providers"][key]
+    if p["path"] == path and p["account"]:
+        return p["account"]
+    email = state["labels"][key].get(path)
+    if email:
+        return email
+    home = os.path.expanduser("~")
+    return path.replace(home, "~", 1) if path.startswith(home) else path
+
+
+def reset_provider(key, path):
+    p = state["providers"][key]
+    p.update({"rows": [], "plan": "", "account": "", "error": None, "path": path})
+
+
+def select_account(key, path):
+    if path not in state["accounts"][key]:
+        return
+    with lock:
+        state["selected"][key] = path
+        reset_provider(key, path)
+    save_settings()
+    threading.Thread(target=do_refresh, daemon=True).start()
+    ui_queue.put("redraw")
+
+
+def add_account(key):
+    pop = popup_ref.get("popup")
+    if pop:
+        pop.hide()
+    launch_provider_login(key, add_account=True)
+
+
+def remove_account(key):
+    with lock:
+        paths = state["accounts"][key]
+        if len(paths) <= 1:
+            return
+        path = state["selected"][key]
+        paths.remove(path)
+        state["labels"][key].pop(path, None)
+        state["selected"][key] = paths[0]
+        reset_provider(key, paths[0])
+    save_settings()
+    threading.Thread(target=do_refresh, daemon=True).start()
+    ui_queue.put("redraw")
+
+
+def show_provider_settings(root, initial=False):
+    """First-run provider setup and the reusable provider/language settings dialog."""
+    from PIL import ImageTk
+    win = tk.Toplevel(root)
+    win.title(t("setup.title"))
+    win.configure(bg=PANEL)
+    win.resizable(False, False)
+    win.attributes("-topmost", True)
+    win.grab_set()
+
+    body = tk.Frame(win, bg=PANEL)
+    body.pack(fill="both", expand=True, padx=24, pady=20)
+    tk.Label(body, text=t("setup.heading"), bg=PANEL, fg=FG,
+             font=(DISPLAY, 17)).pack(anchor="w")
+    tk.Label(body, text=t("setup.description"), bg=PANEL, fg=SEC,
+             font=(FONT, 9), wraplength=420, justify="left").pack(anchor="w", pady=(5, 16))
+
+    tk.Label(body, text=t("setup.providers"), bg=PANEL, fg=FG,
+             font=(FONT, 10, "bold")).pack(anchor="w")
+    vars_by_key = {}
+    win._provider_images = []
+    for key, name, _logo, _color, supported in PROVIDER_CATALOG:
+        if not supported:
+            continue
+        row = tk.Frame(body, bg=PANEL)
+        row.pack(fill="x", pady=(8, 0))
+        var = tk.BooleanVar(value=state["enabled"][key])
+        vars_by_key[key] = var
+        logo = ImageTk.PhotoImage(provider_logo(key, 20))
+        win._provider_images.append(logo)
+        tk.Label(row, image=logo, bg=PANEL).pack(side="left", padx=(0, 5))
+        tk.Checkbutton(row, text=name, variable=var, bg=PANEL, fg=FG,
+                       activebackground=PANEL, activeforeground=FG, selectcolor=CARD,
+                       font=(FONT, 10)).pack(side="left")
+        button_text = t("setup.signin_claude") if key == "claude" else t("setup.signin_codex")
+        tk.Button(row, text=button_text, command=lambda k=key: launch_provider_login(k),
+                  bg=CARD, fg=FG, activebackground=BORDER, activeforeground=FG,
+                  relief="flat", padx=10, pady=4).pack(side="right")
+
+    planned = [item for item in PROVIDER_CATALOG if not item[4]]
+    tk.Label(body, text=t("setup.coming_soon", len(planned)), bg=PANEL, fg=MUTED,
+             font=(FONT, 9, "bold")).pack(anchor="w", pady=(16, 5))
+    catalog_grid = tk.Frame(body, bg=PANEL)
+    catalog_grid.pack(fill="x")
+    for i, (key, name, _logo, _color, _supported) in enumerate(planned):
+        card = tk.Frame(catalog_grid, bg=CARD, width=128, height=34)
+        card.grid(row=i // 3, column=i % 3, sticky="ew", padx=(0, 6), pady=(0, 5))
+        card.grid_propagate(False)
+        logo = ImageTk.PhotoImage(provider_logo(key, 20))
+        win._provider_images.append(logo)
+        tk.Label(card, image=logo, bg=CARD).pack(side="left", padx=(6, 5), pady=5)
+        tk.Label(card, text=name, bg=CARD, fg=MUTED, font=(FONT, 8),
+                 anchor="w").pack(side="left", fill="x", expand=True)
+    for column in range(3):
+        catalog_grid.grid_columnconfigure(column, weight=1)
+
+    tk.Label(body, text=t("setup.language"), bg=PANEL, fg=FG,
+             font=(FONT, 10, "bold")).pack(anchor="w", pady=(16, 4))
+    lang_var = tk.StringVar(value=state["lang"])
+    lang_row = tk.Frame(body, bg=PANEL)
+    lang_row.pack(anchor="w")
+    for code, title in (("en", "English"), ("ro", "Română")):
+        tk.Radiobutton(lang_row, text=title, variable=lang_var, value=code, bg=PANEL, fg=FG,
+                       activebackground=PANEL, activeforeground=FG, selectcolor=CARD,
+                       font=(FONT, 9)).pack(side="left", padx=(0, 14))
+
+    tk.Label(body, text=t("setup.initial_note"), bg=PANEL, fg=MUTED,
+             font=(FONT, 8), wraplength=420, justify="left").pack(anchor="w", pady=(13, 0))
+    status = tk.Label(body, text="", bg=PANEL, fg=WARN, font=(FONT, 9),
+                      wraplength=420, justify="left")
+    status.pack(anchor="w", pady=(8, 0))
+    setup_ref["status"] = status
+
+    def apply(close=False):
+        if not any(v.get() for v in vars_by_key.values()):
+            status.configure(text=t("setup.enable_one"))
+            return
+        for key, var in vars_by_key.items():
+            state["enabled"][key] = bool(var.get())
+            if not var.get():
+                reset_provider(key, state["selected"][key])
+        if not state["enabled"].get(state["tray"]):
+            state["tray"] = next(k for k in state["providers"] if state["enabled"][k])
+        state["lang"] = lang_var.get() if lang_var.get() in LANGS else "en"
+        if initial or state.get("setup_complete"):
+            state["setup_complete"] = True
+        save_settings()
+        threading.Thread(target=do_refresh, daemon=True).start()
+        p = popup_ref.get("popup")
+        if p:
+            if not state["enabled"].get(p.view):
+                p.view = next(k for k in state["providers"] if state["enabled"][k])
+            ui_queue.put("redraw")
+        refresh_menu()
+        if close:
+            setup_ref.pop("status", None)
+            win.destroy()
+        else:
+            status.configure(text=t("setup.checking"))
+
+    def close_dialog():
+        if initial and not state.get("setup_complete"):
+            state["setup_complete"] = True
+            save_settings()
+        win.grab_release()
+        win.destroy()
+        setup_ref.pop("status", None)
+
+    actions = tk.Frame(body, bg=PANEL)
+    actions.pack(fill="x", pady=(18, 0))
+    tk.Button(actions, text=t("setup.refresh"), command=lambda: apply(False),
+              bg=CARD, fg=FG, activebackground=BORDER, activeforeground=FG,
+              relief="flat", padx=12, pady=6).pack(side="left")
+    tk.Button(actions, text=t("setup.done"), command=lambda: apply(True),
+              bg=ACCENT, fg="#111111", activebackground=ACCENT,
+              relief="flat", padx=18, pady=6).pack(side="right")
+    if not initial:
+        tk.Button(actions, text=t("setup.cancel"), command=close_dialog,
+                  bg=PANEL, fg=SEC, activebackground=PANEL, activeforeground=FG,
+                  relief="flat", padx=10, pady=6).pack(side="right", padx=(0, 8))
+    win.protocol("WM_DELETE_WINDOW", close_dialog)
+    win.update_idletasks()
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    ww, wh = win.winfo_reqwidth(), win.winfo_reqheight()
+    win.geometry("%dx%d+%d+%d" % (ww, wh, (sw - ww) // 2, (sh - wh) // 2))
+    win.lift()
+    return win
+
+
+def launch_provider_login(key, add_account=False):
+    """Start provider CLI login; additional accounts get isolated CLI credential homes."""
+    exe, args = (("claude", ["auth", "login", "--claudeai"]) if key == "claude"
+                 else ("codex", ["login"]))
+    if not shutil.which(exe):
+        item = ("notice", t("setup.cli_missing", exe)) if add_account else ("status", t("setup.cli_missing", exe))
+        ui_queue.put(item)
+        return
+    try:
+        credential_home = None
+        if add_account:
+            credential_home = new_account_home(key)
+        env = os.environ.copy()
+        if add_account:
+            env["CLAUDE_CONFIG_DIR" if key == "claude" else "CODEX_HOME"] = credential_home
+        command = subprocess.list2cmdline([exe] + args)
+        process = subprocess.Popen(command, shell=True, env=env,
+                                   creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        item = ("notice", t("setup.launching")) if add_account else ("status", t("setup.launching"))
+        ui_queue.put(item)
+
+        if add_account:
+            path = account_path_for_home(key, credential_home)
+
+            def finish_login():
+                process.wait()
+                try:
+                    if key == "claude":
+                        creds = load_creds(path).get("claudeAiOauth", {})
+                        valid = bool(creds.get("accessToken"))
+                    else:
+                        auth = load_creds(path)
+                        valid = bool((auth.get("tokens") or {}).get("access_token"))
+                except Exception:
+                    valid = False
+                if not valid:
+                    try:
+                        os.rmdir(credential_home)  # only remove the empty folder we created
+                    except OSError:
+                        pass
+                    ui_queue.put(("notice", t("setup.login_cancelled")))
+                    return
+                with lock:
+                    if path not in state["accounts"][key]:
+                        state["accounts"][key].append(path)
+                select_account(key, path)
+                ui_queue.put(("notice", t("setup.account_added", account_label(key, path))))
+
+            threading.Thread(target=finish_login, daemon=True).start()
+    except Exception as e:
+        item = ("notice", t("err_conn", type(e).__name__)) if add_account else ("status", t("err_conn", type(e).__name__))
+        ui_queue.put(item)
+
+
+def poll_loop():
+    while True:
+        try:
+            do_refresh()
+        except Exception:
+            pass
+        time.sleep(POLL_SECONDS)
+
+
+def _tray_key():
+    """Registry subkey name of our icon in Windows' notification-area settings."""
+    base = r"Control Panel\NotifyIconSettings"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base) as k:
+            for i in range(winreg.QueryInfoKey(k)[0]):
+                name = winreg.EnumKey(k, i)
+                with winreg.OpenKey(k, name) as sk:
+                    try:
+                        if winreg.QueryValueEx(sk, "InitialTooltip")[0] == "ClaudeBar":
+                            return base + "\\" + name
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    return None
+
+
+def tray_pinned():
+    key = _tray_key()
+    if not key:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as sk:
+            return bool(winreg.QueryValueEx(sk, "IsPromoted")[0])
+    except OSError:
+        return False
+
+
+def toggle_tray_pin():
+    key = _tray_key()
+    if key:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as sk:
+            winreg.SetValueEx(sk, "IsPromoted", 0, winreg.REG_DWORD, 0 if tray_pinned() else 1)
+    refresh_menu()
+
+
+def promote_tray_icon():
+    """Show the icon on the taskbar itself, not in the ^ overflow (only if the user never chose)."""
+    base = r"Control Panel\NotifyIconSettings"
+    for _ in range(10):
+        time.sleep(2)
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base) as k:
+                for i in range(winreg.QueryInfoKey(k)[0]):
+                    name = winreg.EnumKey(k, i)
+                    with winreg.OpenKey(k, name, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as sk:
+                        try:
+                            tip = winreg.QueryValueEx(sk, "InitialTooltip")[0]
+                        except OSError:
+                            continue
+                        if tip != "ClaudeBar":
+                            continue
+                        try:
+                            winreg.QueryValueEx(sk, "IsPromoted")
+                        except OSError:
+                            winreg.SetValueEx(sk, "IsPromoted", 0, winreg.REG_DWORD, 1)
+                        return
+        except OSError:
+            pass
+
+
+def mt(key, *args):
+    """pystray menu text callable, so a language switch updates an already built menu."""
+    return lambda _item: t(key, *args)
+
+
+def fill_ctx(ctx):
+    ctx.delete(0, "end")
+    ctx.add_command(label=("✓ " if tray_pinned() else "    ") + t("menu.pin"), command=toggle_tray_pin)
+    ctx.add_command(label=("✓ " if autostart_on() else "    ") + t("menu.autostart"), command=toggle_autostart)
+    ctx.add_separator()
+    for key, name, _c in PROVIDERS:
+        ctx.add_command(label=("● " if state["tray"] == key else "    ") + t("menu.tray", name),
+                        command=lambda k=key: set_tray(k))
+    ctx.add_separator()
+    lang = tk.Menu(ctx, tearoff=0)
+    lang.add_command(label=("● " if state["lang"] == "ro" else "    ") + "Română",
+                     command=lambda: set_lang("ro"))
+    lang.add_command(label=("● " if state["lang"] == "en" else "    ") + "English",
+                     command=lambda: set_lang("en"))
+    ctx.add_cascade(label="    " + t("menu.lang"), menu=lang)
+    ctx.add_command(label="    " + t("menu.providers"), command=lambda: ui_queue.put("settings"))
+    ctx.add_separator()
+    ctx.add_command(label="    " + t("menu.quit"), command=lambda: ui_queue.put("quit"))
+
+
+def main():
+    if "--once" in sys.argv:
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+        refresh()
+        for key, name, _c in PROVIDERS:
+            p = state["providers"][key]
+            print("[%s%s]" % (name, " · " + p["plan"] if p["plan"] else ""))
+            for r in p["rows"]:
+                print(" ", row_label(r), "%.0f%%" % r["used"], r["pace"], pace_text(r["pace"]))
+            print(" ", error_text(p["error"]) or "ok")
+        return
+    shot = "--shot" in sys.argv
+    if not shot:
+        ctypes.windll.kernel32.CreateMutexW(None, False, "ClaudeBarWinSingleton")
+        if ctypes.windll.kernel32.GetLastError() == 183:
+            return
+    root = tk.Tk()
+    root.withdraw()
+    ctx = tk.Menu(root, tearoff=0)
+    fill_ctx(ctx)
+    popup = Popup(root, ctx)
+    popup_ref["popup"] = popup
+    if shot:
+        refresh()
+        popup.show()
+        out = sys.argv[sys.argv.index("--shot") + 1]
+
+        def grab():
+            from PIL import ImageGrab
+            w = popup.win
+            x, y, wd, ht = w.winfo_rootx(), w.winfo_rooty(), w.winfo_width(), w.winfo_height()
+            ImageGrab.grab(bbox=(x - 6, y - 6, x + wd + 6, y + ht + 60), all_screens=True).save(out)
+            root.destroy()
+        root.after(1500, grab)
+        root.mainloop()
+        return
+
+    menu = pystray.Menu(
+        pystray.MenuItem(mt("menu.open"), lambda i, _: ui_queue.put("toggle"), default=True, visible=False),
+        pystray.MenuItem(mt("menu.refresh"),
+                         lambda i, _: threading.Thread(target=do_refresh, daemon=True).start()),
+        pystray.MenuItem(mt("menu.tray", "Claude"), lambda i, _: set_tray("claude"), radio=True,
+                         checked=lambda _: state["tray"] == "claude",
+                         visible=lambda _: state["enabled"]["claude"]),
+        pystray.MenuItem(mt("menu.tray", "ChatGPT"), lambda i, _: set_tray("codex"), radio=True,
+                         checked=lambda _: state["tray"] == "codex",
+                         visible=lambda _: state["enabled"]["codex"]),
+        pystray.MenuItem(mt("menu.pin"), lambda i, _: toggle_tray_pin(),
+                         checked=lambda _: tray_pinned()),
+        pystray.MenuItem(mt("menu.autostart"), lambda i, _: toggle_autostart(),
+                         checked=lambda _: autostart_on()),
+        pystray.MenuItem(mt("menu.lang"), pystray.Menu(
+            pystray.MenuItem("Română", lambda i, _: set_lang("ro"), radio=True,
+                             checked=lambda _: state["lang"] == "ro"),
+            pystray.MenuItem("English", lambda i, _: set_lang("en"), radio=True,
+                             checked=lambda _: state["lang"] == "en"),
+        )),
+        pystray.MenuItem(mt("menu.providers"), lambda i, _: ui_queue.put("settings")),
+        pystray.MenuItem(mt("menu.quit"), lambda i, _: (i.stop(), ui_queue.put("quit"))),
+    )
+    icon = pystray.Icon(APP_NAME, make_icon(), "ClaudeBar", menu)
+    icon_ref["icon"] = icon
+    icon.run_detached()
+    threading.Thread(target=poll_loop, daemon=True).start()
+    threading.Thread(target=promote_tray_icon, daemon=True).start()
+
+    def pump():
+        try:
+            while True:
+                m = ui_queue.get_nowait()
+                if m == "toggle":
+                    popup.toggle()
+                elif m == "redraw":
+                    popup.redraw()
+                elif m == "settings":
+                    show_provider_settings(root, initial=False)
+                elif isinstance(m, tuple) and m[0] == "status":
+                    label = setup_ref.get("status")
+                    if label:
+                        try:
+                            label.configure(text=m[1])
+                        except tk.TclError:
+                            pass
+                elif isinstance(m, tuple) and m[0] == "notice":
+                    from tkinter import messagebox
+                    messagebox.showinfo(t("menu.providers"), m[1], parent=root)
+                elif m == "quit":
+                    icon.stop()
+                    root.destroy()
+                    return
+        except queue.Empty:
+            pass
+        root.after(150, pump)
+
+    pump()
+    if not state.get("setup_complete"):
+        root.after(500, lambda: show_provider_settings(root, initial=True))
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
