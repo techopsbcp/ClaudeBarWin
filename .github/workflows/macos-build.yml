@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14   # Apple silicon (M-series)
+    runs-on: macos-latest   # Apple silicon (M-series) runner
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
