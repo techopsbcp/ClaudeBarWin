@@ -1996,6 +1996,8 @@ def fill_ctx(ctx):
     ctx.add_command(label=("✓ " if autostart_on() else "    ") + t("menu.autostart"), command=toggle_autostart)
     ctx.add_separator()
     for key, name, _c in sorted(PROVIDERS, key=lambda it: it[1].lower()):
+        if not state["enabled"][key]:
+            continue  # only enabled (connected) providers can drive the tray
         ctx.add_command(label=("● " if state["tray"] == key else "    ") + t("menu.tray", name),
                         command=lambda k=key: set_tray(k))
     ctx.add_separator()
