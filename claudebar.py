@@ -29,6 +29,8 @@ import winreg
 from datetime import datetime, timezone
 
 import pystray
+RES_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
 from PIL import Image, ImageDraw, ImageFont
 
 CRED = os.path.join(os.path.expanduser("~"), ".claude", ".credentials.json")
@@ -470,7 +472,7 @@ def provider_logo(key, size):
     logo = PROVIDER_LOGOS.get(key, key)
     cache_key = (logo, size)
     if cache_key not in _provider_logo_cache:
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "providers", logo + ".png")
+        path = os.path.join(RES_DIR, "assets", "providers", logo + ".png")
         try:
             image = Image.open(path).convert("RGBA")
             image.thumbnail((size, size), Image.Resampling.LANCZOS)
@@ -788,7 +790,7 @@ class Popup:
             return
         except Exception:
             import traceback
-            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "claudebar.log"), "a") as lf:
+            with open(os.path.join(APP_DIR, "claudebar.log"), "a") as lf:
                 lf.write(traceback.format_exc() + "\n")
         self.root.after(30, self._watch_click)
 
@@ -996,6 +998,8 @@ class Popup:
 
 # ---------------- autostart / tray ----------------
 def autostart_cmd():
+    if getattr(sys, "frozen", False):
+        return '"%s"' % sys.executable
     exe = sys.executable.replace("python.exe", "pythonw.exe")
     return '"%s" "%s"' % (exe, os.path.abspath(__file__))
 
