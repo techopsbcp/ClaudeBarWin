@@ -7,7 +7,7 @@ python3 -m pip install -r requirements-mac.txt pyinstaller
 rm -rf build dist
 python3 -m PyInstaller --noconfirm --windowed --name QuotaBar \
   --icon assets/QuotaBar.icns --osx-bundle-identifier com.blucp.quotabar \
-  --add-data "assets:assets" --hidden-import quotabar --collect-submodules rumps --collect-data certifi quotabar_mac.py
+  --add-data "assets:assets" --hidden-import quotabar --hidden-import quotabar_mac_ui --collect-submodules rumps --collect-data certifi quotabar_mac.py
 PLIST="dist/QuotaBar.app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$PLIST" 2>/dev/null || \
   /usr/libexec/PlistBuddy -c "Set :LSUIElement true" "$PLIST"   # menu-bar only, no Dock icon

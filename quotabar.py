@@ -17,6 +17,7 @@ import getpass
 import json
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -68,13 +69,73 @@ APP_NAME = "QuotaBar"
 LEGACY_NAMES = ("ClaudeBarWin", "ClaudeBar")
 LANGS = ("ro", "en")
 
-# Graphite ramp (unslop tokens); Claude orange and ChatGPT green as the two brand accents
-PANEL = CARD = "#19191b"
-BORDER = "#2a2a2c"
-FG, SEC, MUTED = "#ededed", "#a1a1a6", "#85858b"
-TRACK, ACCENT = "#2f2f33", "#d97757"
-OK, WARN, ORANGE, BAD = "#4cc38a", "#d9a441", "#e08a3c", "#e5484d"
+# Windows 11 Fluent palettes. Flyout colours follow the system light/dark setting and accent colour
+# (see apply_theme); ACCENT stays the Claude brand orange, used for the tray digits only.
+ACCENT = "#d97757"
 GPT = "#10a37f"
+PALETTES = {
+    "dark": dict(PANEL="#202020", CARD="#2b2b2b", BORDER="#383838", FG="#ffffff", SEC="#c5c5c5",
+                 MUTED="#9d9d9d", TRACK="#404040", HOVER="#2f2f2f", OK="#6ccb5f", WARN="#fce100",
+                 ORANGE="#fcb040", BAD="#ff7b7b", WINBORDER="#3b3b3b", FILL_BAD="#e5484d"),
+    "light": dict(PANEL="#f3f3f3", CARD="#fbfbfb", BORDER="#e0e0e0", FG="#1a1a1a", SEC="#5d5d5d",
+                  MUTED="#707070", TRACK="#d6d6d6", HOVER="#e8e8e8", OK="#0f7b0f", WARN="#9d5d00",
+                  ORANGE="#b05a00", BAD="#c42b1c", WINBORDER="#d4d4d4", FILL_BAD="#c42b1c"),
+}
+THEME_LIGHT = False
+SYS_ACCENT = "#60cdff"
+PERSONALIZE_KEY = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+ACCENT_KEY = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"
+
+
+def _reg_value(path, name):
+    if not winreg:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as k:
+            return winreg.QueryValueEx(k, name)[0]
+    except OSError:
+        return None
+
+
+def system_is_light(scope="system"):
+    """True when Windows is set to the light theme. scope 'system' = taskbar and flyouts, 'apps' = app windows."""
+    forced = os.environ.get("QUOTABAR_THEME", "").lower()
+    if forced in ("light", "dark"):
+        return forced == "light"
+    v = _reg_value(PERSONALIZE_KEY, "SystemUsesLightTheme" if scope == "system" else "AppsUseLightTheme")
+    return bool(v) if v is not None else False
+
+
+def system_accent(light):
+    """The user's Windows accent colour, in the shade Fluent uses for filled controls."""
+    forced = os.environ.get("QUOTABAR_ACCENT", "")
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", forced):
+        return forced.lower()
+    pal = _reg_value(ACCENT_KEY, "AccentPalette")
+    if isinstance(pal, (bytes, bytearray)) and len(pal) >= 20:
+        i = 4 if light else 1  # Dark1 on a light theme, Light2 on a dark one (AccentFillColorDefault)
+        return "#%02x%02x%02x" % tuple(pal[i * 4:i * 4 + 3])
+    return "#0067c0" if light else "#60cdff"
+
+
+def apply_theme(scope="system"):
+    """Load the light or dark palette and the accent colour into the module colour names."""
+    global PANEL, CARD, BORDER, FG, SEC, MUTED, TRACK, HOVER, OK, WARN, ORANGE, BAD, WINBORDER, FILL_BAD
+    global STAGE_COLOR, STAGE_TEXT, THEME_LIGHT, SYS_ACCENT
+    THEME_LIGHT = system_is_light(scope)
+    c = PALETTES["light" if THEME_LIGHT else "dark"]
+    PANEL, CARD, BORDER, FG, SEC = c["PANEL"], c["CARD"], c["BORDER"], c["FG"], c["SEC"]
+    MUTED, TRACK, HOVER, OK, WARN = c["MUTED"], c["TRACK"], c["HOVER"], c["OK"], c["WARN"]
+    ORANGE, BAD, WINBORDER, FILL_BAD = c["ORANGE"], c["BAD"], c["WINBORDER"], c["FILL_BAD"]
+    SYS_ACCENT = system_accent(THEME_LIGHT)
+    STAGE_COLOR = {"onTrack": OK, "slightlyBehind": OK, "behind": OK, "farBehind": OK,
+                   "slightlyAhead": WARN, "ahead": ORANGE, "farAhead": BAD}
+    STAGE_TEXT = {"onTrack": SEC, "slightlyBehind": OK, "behind": OK, "farBehind": OK,
+                  "slightlyAhead": WARN, "ahead": BAD, "farAhead": BAD}
+    return THEME_LIGHT
+
+
+apply_theme()
 PROVIDERS = [("claude", "Claude", ACCENT), ("codex", "ChatGPT", GPT),
              ("openrouter", "OpenRouter", "#c8ff00"), ("deepseek", "DeepSeek", "#4d6bfe"),
              ("nvidia", "NVIDIA Build", "#76b900"),
@@ -128,11 +189,7 @@ DISPLAY = "Segoe UI Variable Display"
 ICONFONT = "Segoe Fluent Icons"
 
 # tray digits: colour = pace stage
-STAGE_COLOR = {"onTrack": OK, "slightlyBehind": OK, "behind": OK, "farBehind": OK,
-               "slightlyAhead": WARN, "ahead": ORANGE, "farAhead": BAD}
-# flyout: only the delta text carries colour, and only when it means something
-STAGE_TEXT = {"onTrack": SEC, "slightlyBehind": OK, "behind": OK, "farBehind": OK,
-              "slightlyAhead": WARN, "ahead": BAD, "farAhead": BAD}
+# STAGE_COLOR / STAGE_TEXT are rebuilt by apply_theme (flyout: only the delta text carries colour).
 
 def default_lang():
     try:
@@ -1030,7 +1087,7 @@ _provider_logo_cache = {}
 def provider_logo(key, size):
     """Load a bundled provider brand mark, scaled once for the dark tray UI."""
     logo = PROVIDER_LOGOS.get(key, key)
-    cache_key = (logo, size)
+    cache_key = (logo, size, THEME_LIGHT)
     if cache_key not in _provider_logo_cache:
         path = os.path.join(RES_DIR, "assets", "providers", logo + ".png")
         try:
@@ -1040,6 +1097,10 @@ def provider_logo(key, size):
             canvas.alpha_composite(image, ((size - image.width) // 2, (size - image.height) // 2))
         except Exception:
             canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        if THEME_LIGHT:  # the bundled marks are white; recolour them to the light theme's text colour
+            tint = Image.new("RGBA", canvas.size, tuple(int(FG[i:i + 2], 16) for i in (1, 3, 5)) + (0,))
+            tint.putalpha(canvas.getchannel("A"))
+            canvas = tint
         _provider_logo_cache[cache_key] = canvas
     return _provider_logo_cache[cache_key].copy()
 
@@ -1264,17 +1325,63 @@ def tooltip():
 
 
 # ---------------- Windows 11 flyout ----------------
-def dwm_style(hwnd):
+def colorref(hex_color):
+    r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+    return r | (g << 8) | (b << 16)
+
+
+def dwm_style(hwnd, border=True):
+    """Windows 11 window chrome: rounded corners, immersive dark/light mode and a theme-coloured border."""
     try:
         dwm = ctypes.windll.dwmapi
         v = ctypes.c_int(2)  # DWMWCP_ROUND
         dwm.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(v), 4)
-        dark = ctypes.c_int(1)
+        dark = ctypes.c_int(0 if THEME_LIGHT else 1)
         dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), 4)
-        border = ctypes.c_int(0x002C2A2A)  # COLORREF BGR
-        dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(border), 4)
+        if border:
+            col = ctypes.c_int(colorref(WINBORDER))
+            dwm.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(col), 4)
     except Exception:
         pass
+
+
+def enable_themed_menus():
+    """Let native menus (tray menu, gear menu) follow the system light/dark setting, as in Windows 11."""
+    try:
+        ux = ctypes.windll.uxtheme
+        ux[135](1)  # SetPreferredAppMode(AllowDark): follow the system setting
+        ux[136]()   # FlushMenuThemes
+    except Exception:
+        pass
+
+
+_img_cache = {}
+
+
+def rr_image(w, h, r, fill):
+    """Anti-aliased rounded rectangle (drawn at 4x and scaled down) for canvas backgrounds and pills."""
+    key = ("rr", w, h, r, fill)
+    if key not in _img_cache:
+        k = 4
+        img = Image.new("RGBA", (max(1, w) * k, max(1, h) * k), (0, 0, 0, 0))
+        ImageDraw.Draw(img).rounded_rectangle((0, 0, max(1, w) * k - 1, max(1, h) * k - 1), radius=r * k, fill=fill)
+        _img_cache[key] = img.resize((max(1, w), max(1, h)), Image.Resampling.LANCZOS)
+    return _img_cache[key].copy()
+
+
+def pill_image(w, h, track, fill, frac):
+    """Fluent progress bar: a rounded track with a rounded indicator covering frac (0..1)."""
+    key = ("pill", w, h, track, fill, round(frac, 3))
+    if key not in _img_cache:
+        k = 4
+        img = Image.new("RGBA", (w * k, h * k), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle((0, 0, w * k - 1, h * k - 1), radius=h * k // 2, fill=track)
+        if frac > 0:
+            fw = max(h, round(w * min(frac, 1.0)))
+            d.rounded_rectangle((0, 0, fw * k - 1, h * k - 1), radius=h * k // 2, fill=fill)
+        _img_cache[key] = img.resize((w, h), Image.Resampling.LANCZOS)
+    return _img_cache[key].copy()
 
 
 def rounded_bar(cv, w, h, frac, fill):
@@ -1339,12 +1446,14 @@ class Popup:
         self.hidden_at = time.time()
         self._anim(w, closing=True)
 
-    def _anim(self, w, closing, step=0, steps=11):
+    def _anim(self, w, closing, step=0, steps=None):
+        # Windows 11 flyout motion: a decelerating slide up with a fade in; a quick fade out on close
+        steps = steps or (6 if closing else 15)
         try:
             k = (step + 1) / steps
-            k = 1 - (1 - k) ** 3  # ease-out
+            k = 1 - (1 - k) ** (3 if closing else 4)  # ease-out
             a = (1 - k) if closing else k
-            off = int(8 * (k if closing else 1 - k))
+            off = int(10 * k) if closing else int(32 * (1 - k))
             w.attributes("-alpha", max(0.0, min(1.0, a)))
             w.geometry("+%d+%d" % (self.pos[0], self.pos[1] + off))
             if step + 1 < steps:
@@ -1356,6 +1465,7 @@ class Popup:
 
     def show(self):
         _dismiss_overflow()
+        apply_theme("system")
         w = tk.Toplevel(self.root)
         self.win = w
         w.overrideredirect(True)
@@ -1458,8 +1568,20 @@ class Popup:
         inner = W - 2 * x0
         f9, f10, f10b = self._font("9"), self._font("10"), self._font("10b")
         keep = self._img_keep
-        hand = lambda tag: (c.tag_bind(tag, "<Enter>", lambda e: c.configure(cursor="hand2")),
-                            c.tag_bind(tag, "<Leave>", lambda e: c.configure(cursor="")))
+
+        def hand(tag, hov=None):
+            """Hand cursor plus, when given, a Fluent hover background (a hidden canvas item) on hover."""
+            def enter(_e):
+                c.configure(cursor="hand2")
+                if hov is not None:
+                    c.itemconfigure(hov, state="normal")
+
+            def leave(_e):
+                c.configure(cursor="")
+                if hov is not None:
+                    c.itemconfigure(hov, state="hidden")
+            c.tag_bind(tag, "<Enter>", enter)
+            c.tag_bind(tag, "<Leave>", leave)
 
         # --- tabs
         y = 16
@@ -1491,7 +1613,10 @@ class Popup:
                 x = x0
                 y += rh + 14
             tag = "tab_" + key
-            c.create_rectangle(x, y, x + bw, y + rh + 7, fill=PANEL, outline="", tags=(tag,))
+            c.create_rectangle(x - 6, y - 4, x + bw + 6, y + rh + 10, fill=PANEL, outline="", tags=(tag,))
+            himg = ImageTk.PhotoImage(rr_image(int(bw) + 12, rh + 14, 6, HOVER))
+            keep.append(himg)
+            hov = c.create_image(x - 6, y - 4, image=himg, anchor="nw", state="hidden", tags=(tag,))
             logo = ImageTk.PhotoImage(provider_logo(key, 18))
             keep.append(logo)
             c.create_image(x, y + rh / 2, image=logo, anchor="w", tags=(tag,))
@@ -1503,12 +1628,14 @@ class Popup:
             if pct and not (drop and not sel):
                 c.create_text(tx, y + rh / 2 + 1, text=pct, anchor="w", fill=SEC if sel else MUTED,
                               font=f9, tags=(tag,))
-            if sel:
-                c.create_rectangle(x, y + rh + 5, x + bw, y + rh + 7, fill=brand, outline="")
+            if sel:  # Fluent selection indicator: a short rounded accent bar
+                uimg = ImageTk.PhotoImage(rr_image(max(16, int(bw)), 3, 1, SYS_ACCENT))
+                keep.append(uimg)
+                c.create_image(x, y + rh + 5, image=uimg, anchor="nw")
             c.tag_bind(tag, "<Button-1>", lambda e, k=key: self.set_view(k))
-            hand(tag)
+            hand(tag, hov)
             x += bw + gap
-        color = next((col for k, _n, col in keys if k == view), ACCENT)
+        color = SYS_ACCENT  # bars follow the Windows accent colour, as native Fluent progress bars do
         y += rh + 7
 
         # --- account row
@@ -1547,7 +1674,7 @@ class Popup:
                     y += f9.metrics("linespace")
                 continue
             pace = r["pace"]
-            fill = BAD if r["used"] >= 90 else color
+            fill = FILL_BAD if r["used"] >= 90 else color
             left_txt, right_txt = pace_text(pace)
             dcol = STAGE_TEXT[pace["stage"]] if pace else SEC
             local = r["resets_at"].astimezone() if r["resets_at"] else None
@@ -1569,10 +1696,9 @@ class Popup:
                 rtl([(r.get("value", ""), MUTED), ("%.0f%%" % r["used"], FG)], y, f10 if not r.get("value") else f9)
                 y += f10.metrics("linespace") + 8
                 bar_h = 4
-            c.create_rectangle(x0, y + 4, x0 + inner, y + 4 + bar_h, fill=TRACK, outline="")
-            if r["used"] > 0:
-                c.create_rectangle(x0, y + 4, x0 + max(2, inner * min(r["used"], 100) / 100), y + 4 + bar_h,
-                                   fill=fill, outline="")
+            bimg = ImageTk.PhotoImage(pill_image(inner, bar_h, TRACK, fill, min(r["used"], 100) / 100))
+            keep.append(bimg)
+            c.create_image(x0, y + 4, image=bimg, anchor="nw")
             if pace:
                 mx = x0 + min(max(inner * pace["expected"] / 100, 1), inner - 1)
                 c.create_line(mx, y, mx, y + bar_h + 8, fill=FG, width=2)
@@ -1607,13 +1733,21 @@ class Popup:
         y += 1 + 12
         c.create_text(x0, y, text=t("updated", up.strftime("%H:%M") if up else "--:--"), anchor="nw", fill=MUTED,
                       font=f9)
+        iw, ih = icon.measure("\ue713"), icon.metrics("linespace")
+        btn_w, btn_h = iw + 14, ih + 8
+        himg = ImageTk.PhotoImage(rr_image(btn_w, btn_h, 4, HOVER))
+        keep.append(himg)
+        hovers = {}
+        for tag, cx in (("gear", W - x0 - iw / 2), ("refresh", W - x0 - iw - 16 - iw / 2)):
+            hovers[tag] = c.create_image(cx, y - 2 + ih / 2, image=himg, anchor="center", state="hidden",
+                                         tags=(tag,))
         c.create_text(W - x0, y - 2, text="\ue713", anchor="ne", fill=SEC, font=icon, tags=("gear",))
-        c.create_text(W - x0 - icon.measure("\ue713") - 16, y - 2, text="\ue72c", anchor="ne", fill=SEC, font=icon,
+        c.create_text(W - x0 - iw - 16, y - 2, text="\ue72c", anchor="ne", fill=SEC, font=icon,
                       tags=("refresh",))
         c.tag_bind("gear", "<Button-1>", self.open_menu)
         c.tag_bind("refresh", "<Button-1>", lambda e: threading.Thread(target=do_refresh, daemon=True).start())
-        hand("gear")
-        hand("refresh")
+        hand("gear", hovers["gear"])
+        hand("refresh", hovers["refresh"])
         return y + max(f9.metrics("linespace"), icon.metrics("linespace")) + 12
 
     def _measure(self, up, provs):
@@ -1865,12 +1999,78 @@ def connect_local(key, var=None):
     ui_queue.put("redraw")
 
 
+def fluent_theme(root):
+    """Apply the Sun Valley (Windows 11 Fluent) ttk theme in the app's light/dark mode; returns its bg."""
+    apply_theme("apps")
+    try:
+        import sv_ttk
+        sv_ttk.set_theme("light" if THEME_LIGHT else "dark", root)
+    except Exception:
+        pass
+    return "#fafafa" if THEME_LIGHT else "#1c1c1c"
+
+
+def fluent_window(win, bg):
+    """Dark/light title bar, rounded corners and theme background for one of our dialogs."""
+    win.configure(bg=bg)
+    try:
+        win.update_idletasks()
+        dwm_style(ctypes.windll.user32.GetParent(win.winfo_id()) or win.winfo_id(), border=False)
+    except Exception:
+        pass
+
+
+def _ttk_card(parent, **kw):
+    from tkinter import ttk
+    try:
+        return ttk.Frame(parent, style="Card.TFrame", **kw)
+    except tk.TclError:
+        return ttk.Frame(parent, **kw)
+
+
+def ask_api_key(parent, name):
+    """Modal Fluent dialog asking for an API key; returns the text or None."""
+    from tkinter import ttk
+    bg = fluent_theme(parent)
+    win = tk.Toplevel(parent)
+    win.title(t("setup.key_title", name))
+    win.resizable(False, False)
+    win.attributes("-topmost", True)
+    fluent_window(win, bg)
+    body = ttk.Frame(win, padding=(24, 20))
+    body.pack(fill="both", expand=True)
+    ttk.Label(body, text=t("setup.key_title", name), font=(DISPLAY, 15)).pack(anchor="w")
+    ttk.Label(body, text=t("setup.key_prompt", name), foreground=SEC, wraplength=380,
+              justify="left").pack(anchor="w", pady=(6, 12))
+    entry = ttk.Entry(body, show="\u2022", width=48)
+    entry.pack(fill="x")
+    result = {"v": None}
+
+    def ok(_e=None):
+        result["v"] = entry.get().strip() or None
+        win.destroy()
+    row = ttk.Frame(body)
+    row.pack(fill="x", pady=(16, 0))
+    try:
+        ttk.Button(row, text=t("setup.done"), style="Accent.TButton", command=ok).pack(side="right")
+    except tk.TclError:
+        ttk.Button(row, text=t("setup.done"), command=ok).pack(side="right")
+    ttk.Button(row, text=t("setup.cancel"), command=win.destroy).pack(side="right", padx=(0, 8))
+    win.bind("<Return>", ok)
+    win.bind("<Escape>", lambda _e: win.destroy())
+    win.update_idletasks()
+    sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
+    win.geometry("+%d+%d" % ((sw - win.winfo_reqwidth()) // 2, (sh - win.winfo_reqheight()) // 3))
+    win.grab_set()
+    entry.focus_force()
+    win.wait_window()
+    return result["v"]
+
+
 def prompt_api_key(key, parent=None):
-    from tkinter import simpledialog
     name = next(n for k, n, _c in PROVIDERS if k == key)
     parent = parent or popup_ref["popup"].root
-    value = simpledialog.askstring(t("setup.key_title", name), t("setup.key_prompt", name),
-                                   show="*", parent=parent)
+    value = ask_api_key(parent, name)
     if value is None or not value.strip():
         return
     set_api_key(key, value)
@@ -1888,42 +2088,48 @@ def remove_api_key(key):
 
 
 def show_provider_settings(root, initial=False):
-    """First-run provider setup and the reusable provider/language settings dialog."""
+    """First-run provider setup and the reusable provider/language settings dialog (Windows 11 style)."""
     from PIL import ImageTk
+    from tkinter import ttk
+    bg = fluent_theme(root)
     win = tk.Toplevel(root)
     win.title(t("setup.title"))
-    win.configure(bg=PANEL)
     win.resizable(False, False)
     win.attributes("-topmost", True)
+    fluent_window(win, bg)
     win.grab_set()
 
-    body = tk.Frame(win, bg=PANEL)
-    body.pack(fill="both", expand=True, padx=24, pady=20)
-    tk.Label(body, text=t("setup.heading"), bg=PANEL, fg=FG,
-             font=(DISPLAY, 17)).pack(anchor="w")
-    tk.Label(body, text=t("setup.description"), bg=PANEL, fg=SEC,
-             font=(FONT, 9), wraplength=520, justify="left").pack(anchor="w", pady=(5, 16))
+    def accent_button(parent, **kw):
+        try:
+            return ttk.Button(parent, style="Accent.TButton", **kw)
+        except tk.TclError:
+            return ttk.Button(parent, **kw)
 
-    tk.Label(body, text=t("setup.providers"), bg=PANEL, fg=FG,
-             font=(FONT, 10, "bold")).pack(anchor="w")
+    body = ttk.Frame(win, padding=(28, 22))
+    body.pack(fill="both", expand=True)
+    ttk.Label(body, text=t("setup.heading"), font=(DISPLAY, 18)).pack(anchor="w")
+    ttk.Label(body, text=t("setup.description"), foreground=SEC, wraplength=600,
+              justify="left").pack(anchor="w", pady=(4, 16))
+    ttk.Label(body, text=t("setup.providers"), font=(FONT, 10, "bold")).pack(anchor="w", pady=(0, 8))
     vars_by_key = {}
     win._provider_images = []
-    grid = tk.Frame(body, bg=PANEL)
+    grid = ttk.Frame(body)
     grid.pack(fill="x")
     # enabled providers first, then the rest; each group alphabetical (order fixed when the dialog opens)
     live = sorted((item for item in PROVIDER_CATALOG if item[4]),
                   key=lambda it: (not state["enabled"][it[0]], it[1].lower()))
     for i, (key, name, _logo, _color, _supported) in enumerate(live):
-        row = tk.Frame(grid, bg=PANEL)
-        row.grid(row=i // 2, column=i % 2, sticky="ew", padx=(0, 14), pady=(8, 0))
+        card = _ttk_card(grid, padding=(10, 6))
+        card.grid(row=i // 2, column=i % 2, sticky="ew", padx=(0 if i % 2 == 0 else 8, 0), pady=(0, 8))
         var = tk.BooleanVar(value=state["enabled"][key])
         vars_by_key[key] = var
         logo = ImageTk.PhotoImage(provider_logo(key, 20))
         win._provider_images.append(logo)
-        tk.Label(row, image=logo, bg=PANEL).pack(side="left", padx=(0, 5))
-        tk.Checkbutton(row, text=name, variable=var, bg=PANEL, fg=FG,
-                       activebackground=PANEL, activeforeground=FG, selectcolor=CARD,
-                       font=(FONT, 10)).pack(side="left")
+        ttk.Label(card, image=logo).pack(side="left", padx=(0, 8))
+        try:
+            ttk.Checkbutton(card, text=name, variable=var, style="Switch.TCheckbutton").pack(side="left")
+        except tk.TclError:
+            ttk.Checkbutton(card, text=name, variable=var).pack(side="left")
         if key in API_PROVIDERS:
             button_text, action = t("setup.set_key"), (lambda k=key, w=win, v=var: (v.set(True), prompt_api_key(k, w)))
         elif key in LOCAL_PROVIDERS:
@@ -1931,45 +2137,37 @@ def show_provider_settings(root, initial=False):
         else:
             button_text = t("setup.signin_claude") if key == "claude" else t("setup.signin_codex")
             action = (lambda k=key: launch_provider_login(k))
-        tk.Button(row, text=button_text, command=action,
-                  bg=CARD, fg=FG, activebackground=BORDER, activeforeground=FG,
-                  relief="flat", padx=8, pady=3, font=(FONT, 9)).pack(side="right", padx=(8, 0))
-    grid.grid_columnconfigure(0, weight=1)
-    grid.grid_columnconfigure(1, weight=1)
+        ttk.Button(card, text=button_text, command=action).pack(side="right", padx=(10, 0))
+    grid.grid_columnconfigure(0, weight=1, uniform="col")
+    grid.grid_columnconfigure(1, weight=1, uniform="col")
 
     planned = [item for item in PROVIDER_CATALOG if not item[4]]
-    tk.Label(body, text=t("setup.coming_soon", len(planned)), bg=PANEL, fg=MUTED,
-             font=(FONT, 9, "bold")).pack(anchor="w", pady=(16, 5))
-    tk.Label(body, text=t("setup.coming_soon_note"), bg=PANEL, fg=MUTED, font=(FONT, 8),
-             wraplength=520, justify="left").pack(anchor="w", pady=(0, 5))
-    catalog_grid = tk.Frame(body, bg=PANEL)
+    ttk.Label(body, text=t("setup.coming_soon", len(planned)), foreground=MUTED,
+              font=(FONT, 9, "bold")).pack(anchor="w", pady=(10, 2))
+    ttk.Label(body, text=t("setup.coming_soon_note"), foreground=MUTED, font=(FONT, 8),
+              wraplength=600, justify="left").pack(anchor="w", pady=(0, 6))
+    catalog_grid = ttk.Frame(body)
     catalog_grid.pack(fill="x")
     for i, (key, name, _logo, _color, _supported) in enumerate(planned):
-        card = tk.Frame(catalog_grid, bg=CARD, width=128, height=34)
-        card.grid(row=i // 3, column=i % 3, sticky="ew", padx=(0, 6), pady=(0, 5))
-        card.grid_propagate(False)
-        logo = ImageTk.PhotoImage(provider_logo(key, 20))
+        card = _ttk_card(catalog_grid, padding=(10, 6))
+        card.grid(row=i // 4, column=i % 4, sticky="ew", padx=(0 if i % 4 == 0 else 6, 0), pady=(0, 6))
+        logo = ImageTk.PhotoImage(provider_logo(key, 18))
         win._provider_images.append(logo)
-        tk.Label(card, image=logo, bg=CARD).pack(side="left", padx=(6, 5), pady=5)
-        tk.Label(card, text=name, bg=CARD, fg=MUTED, font=(FONT, 8),
-                 anchor="w").pack(side="left", fill="x", expand=True)
-    for column in range(3):
-        catalog_grid.grid_columnconfigure(column, weight=1)
+        ttk.Label(card, image=logo).pack(side="left", padx=(0, 6))
+        ttk.Label(card, text=name, foreground=MUTED, font=(FONT, 8)).pack(side="left")
+    for column in range(4):
+        catalog_grid.grid_columnconfigure(column, weight=1, uniform="cc")
 
-    tk.Label(body, text=t("setup.language"), bg=PANEL, fg=FG,
-             font=(FONT, 10, "bold")).pack(anchor="w", pady=(16, 4))
+    ttk.Label(body, text=t("setup.language"), font=(FONT, 10, "bold")).pack(anchor="w", pady=(12, 4))
     lang_var = tk.StringVar(value=state["lang"])
-    lang_row = tk.Frame(body, bg=PANEL)
+    lang_row = ttk.Frame(body)
     lang_row.pack(anchor="w")
-    for code, title in (("en", "English"), ("ro", "Română")):
-        tk.Radiobutton(lang_row, text=title, variable=lang_var, value=code, bg=PANEL, fg=FG,
-                       activebackground=PANEL, activeforeground=FG, selectcolor=CARD,
-                       font=(FONT, 9)).pack(side="left", padx=(0, 14))
+    for code, title in (("en", "English"), ("ro", "Rom\u00e2n\u0103")):
+        ttk.Radiobutton(lang_row, text=title, variable=lang_var, value=code).pack(side="left", padx=(0, 16))
 
-    tk.Label(body, text=t("setup.initial_note"), bg=PANEL, fg=MUTED,
-             font=(FONT, 8), wraplength=520, justify="left").pack(anchor="w", pady=(13, 0))
-    status = tk.Label(body, text="", bg=PANEL, fg=WARN, font=(FONT, 9),
-                      wraplength=520, justify="left")
+    ttk.Label(body, text=t("setup.initial_note"), foreground=MUTED, font=(FONT, 8),
+              wraplength=600, justify="left").pack(anchor="w", pady=(12, 0))
+    status = ttk.Label(body, text="", foreground=WARN, wraplength=600, justify="left")
     status.pack(anchor="w", pady=(8, 0))
     setup_ref["status"] = status
 
@@ -2008,18 +2206,12 @@ def show_provider_settings(root, initial=False):
         win.destroy()
         setup_ref.pop("status", None)
 
-    actions = tk.Frame(body, bg=PANEL)
+    actions = ttk.Frame(body)
     actions.pack(fill="x", pady=(18, 0))
-    tk.Button(actions, text=t("setup.refresh"), command=lambda: apply(False),
-              bg=CARD, fg=FG, activebackground=BORDER, activeforeground=FG,
-              relief="flat", padx=12, pady=6).pack(side="left")
-    tk.Button(actions, text=t("setup.done"), command=lambda: apply(True),
-              bg=ACCENT, fg="#111111", activebackground=ACCENT,
-              relief="flat", padx=18, pady=6).pack(side="right")
+    ttk.Button(actions, text=t("setup.refresh"), command=lambda: apply(False)).pack(side="left")
+    accent_button(actions, text=t("setup.done"), command=lambda: apply(True)).pack(side="right")
     if not initial:
-        tk.Button(actions, text=t("setup.cancel"), command=close_dialog,
-                  bg=PANEL, fg=SEC, activebackground=PANEL, activeforeground=FG,
-                  relief="flat", padx=10, pady=6).pack(side="right", padx=(0, 8))
+        ttk.Button(actions, text=t("setup.cancel"), command=close_dialog).pack(side="right", padx=(0, 8))
     win.protocol("WM_DELETE_WINDOW", close_dialog)
     win.update_idletasks()
     sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
@@ -2160,25 +2352,34 @@ def mt(key, *args):
 
 
 def fill_ctx(ctx):
+    """Gear menu, built from native check and radio items so Windows draws the real indicators."""
     ctx.delete(0, "end")
-    ctx.add_command(label=("✓ " if tray_pinned() else "    ") + t("menu.pin"), command=toggle_tray_pin)
-    ctx.add_command(label=("✓ " if autostart_on() else "    ") + t("menu.autostart"), command=toggle_autostart)
+    keep = ctx._keep = []  # Tk variables must outlive this call
+
+    def check(label, value, command):
+        v = tk.BooleanVar(value=value)
+        keep.append(v)
+        ctx.add_checkbutton(label=label, variable=v, onvalue=True, offvalue=False, command=command)
+    check(t("menu.pin"), tray_pinned(), toggle_tray_pin)
+    check(t("menu.autostart"), autostart_on(), toggle_autostart)
     ctx.add_separator()
+    tv = tk.StringVar(value=state["tray"])
+    keep.append(tv)
     for key, name, _c in sorted(PROVIDERS, key=lambda it: it[1].lower()):
         if not state["enabled"][key]:
             continue  # only enabled (connected) providers can drive the tray
-        ctx.add_command(label=("● " if state["tray"] == key else "    ") + t("menu.tray", name),
-                        command=lambda k=key: set_tray(k))
+        ctx.add_radiobutton(label=t("menu.tray", name), variable=tv, value=key,
+                            command=lambda k=key: set_tray(k))
     ctx.add_separator()
     lang = tk.Menu(ctx, tearoff=0)
-    lang.add_command(label=("● " if state["lang"] == "ro" else "    ") + "Română",
-                     command=lambda: set_lang("ro"))
-    lang.add_command(label=("● " if state["lang"] == "en" else "    ") + "English",
-                     command=lambda: set_lang("en"))
-    ctx.add_cascade(label="    " + t("menu.lang"), menu=lang)
-    ctx.add_command(label="    " + t("menu.providers"), command=lambda: ui_queue.put("settings"))
+    lv = tk.StringVar(value=state["lang"])
+    keep.append(lv)
+    lang.add_radiobutton(label="Română", variable=lv, value="ro", command=lambda: set_lang("ro"))
+    lang.add_radiobutton(label="English", variable=lv, value="en", command=lambda: set_lang("en"))
+    ctx.add_cascade(label=t("menu.lang"), menu=lang)
+    ctx.add_command(label=t("menu.providers"), command=lambda: ui_queue.put("settings"))
     ctx.add_separator()
-    ctx.add_command(label="    " + t("menu.quit"), command=lambda: ui_queue.put("quit"))
+    ctx.add_command(label=t("menu.quit"), command=lambda: ui_queue.put("quit"))
 
 
 def main():
@@ -2199,6 +2400,7 @@ def main():
                     print(" ", row_label(r), "%.0f%%" % r["used"], r["pace"], pace_text(r["pace"]))
             print(" ", error_text(p["error"]) or "ok")
         return
+    enable_themed_menus()
     shot = "--shot" in sys.argv
     if not shot:
         ctypes.windll.kernel32.CreateMutexW(None, False, "QuotaBarSingleton")
@@ -2228,29 +2430,29 @@ def main():
         root.mainloop()
         return
 
-    menu = pystray.Menu(
-        pystray.MenuItem(mt("menu.open"), lambda i, _: ui_queue.put("toggle"), default=True, visible=False),
-        pystray.MenuItem(mt("menu.refresh"),
-                         lambda i, _: threading.Thread(target=do_refresh, daemon=True).start()),
-        pystray.MenuItem(mt("menu.tray", "Claude"), lambda i, _: set_tray("claude"), radio=True,
-                         checked=lambda _: state["tray"] == "claude",
-                         visible=lambda _: state["enabled"]["claude"]),
-        pystray.MenuItem(mt("menu.tray", "ChatGPT"), lambda i, _: set_tray("codex"), radio=True,
-                         checked=lambda _: state["tray"] == "codex",
-                         visible=lambda _: state["enabled"]["codex"]),
-        pystray.MenuItem(mt("menu.pin"), lambda i, _: toggle_tray_pin(),
-                         checked=lambda _: tray_pinned()),
-        pystray.MenuItem(mt("menu.autostart"), lambda i, _: toggle_autostart(),
-                         checked=lambda _: autostart_on()),
-        pystray.MenuItem(mt("menu.lang"), pystray.Menu(
+    def tray_items():
+        yield pystray.MenuItem(mt("menu.open"), lambda i, _: ui_queue.put("toggle"), default=True, visible=False)
+        yield pystray.MenuItem(mt("menu.refresh"),
+                               lambda i, _: threading.Thread(target=do_refresh, daemon=True).start())
+        yield pystray.Menu.SEPARATOR
+        for key, name, _c in sorted(PROVIDERS, key=lambda it: it[1].lower()):
+            if state["enabled"][key]:  # only connected providers can drive the tray number
+                yield pystray.MenuItem(mt("menu.tray", name), lambda i, _, k=key: set_tray(k), radio=True,
+                                       checked=lambda _, k=key: state["tray"] == k)
+        yield pystray.Menu.SEPARATOR
+        yield pystray.MenuItem(mt("menu.pin"), lambda i, _: toggle_tray_pin(), checked=lambda _: tray_pinned())
+        yield pystray.MenuItem(mt("menu.autostart"), lambda i, _: toggle_autostart(),
+                               checked=lambda _: autostart_on())
+        yield pystray.MenuItem(mt("menu.lang"), pystray.Menu(
             pystray.MenuItem("Română", lambda i, _: set_lang("ro"), radio=True,
                              checked=lambda _: state["lang"] == "ro"),
             pystray.MenuItem("English", lambda i, _: set_lang("en"), radio=True,
                              checked=lambda _: state["lang"] == "en"),
-        )),
-        pystray.MenuItem(mt("menu.providers"), lambda i, _: ui_queue.put("settings")),
-        pystray.MenuItem(mt("menu.quit"), lambda i, _: (i.stop(), ui_queue.put("quit"))),
-    )
+        ))
+        yield pystray.MenuItem(mt("menu.providers"), lambda i, _: ui_queue.put("settings"))
+        yield pystray.Menu.SEPARATOR
+        yield pystray.MenuItem(mt("menu.quit"), lambda i, _: (i.stop(), ui_queue.put("quit")))
+    menu = pystray.Menu(tray_items)
     icon = pystray.Icon(APP_NAME, make_icon(), "QuotaBar", menu)
     icon_ref["icon"] = icon
     icon.run_detached()

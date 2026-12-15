@@ -28,6 +28,18 @@ jobs:
         run: python quotabar.py --once
       - name: Menu smoke test
         run: python quotabar_mac.py --self-test
+      - name: Render the flyout (light and dark) for review
+        continue-on-error: true
+        run: |
+          mkdir -p shots
+          python quotabar_mac.py --demo --shot shots/flyout-light.png --view claude
+          python quotabar_mac.py --demo --shot shots/flyout-dark.png --view claude --dark
+          python quotabar_mac.py --demo --shot shots/flyout-openrouter.png --view openrouter
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: flyout-screenshots-${{ inputs.runner || 'macos-latest' }}
+          path: shots/*.png
       - name: Build QuotaBar.app
         run: bash scripts/build-mac.sh
       - name: Launch the built app for a few seconds

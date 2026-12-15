@@ -116,5 +116,33 @@ class TlsTests(unittest.TestCase):
         self.assertEqual(core.provider_error("claude", e), ("err_conn", "SSLCertVerificationError"))
 
 
+class FlyoutModelTests(unittest.TestCase):
+    def setUp(self):
+        import quotabar_mac as mac
+        self.mac = mac
+        mac.load_demo()
+
+    def test_tabs_are_alphabetical_and_one_is_selected(self):
+        m = self.mac.flyout_model("claude")
+        names = [t["name"] for t in m["tabs"]]
+        self.assertEqual(names, sorted(names, key=str.lower))
+        self.assertEqual([t["key"] for t in m["tabs"] if t["selected"]], ["claude"])
+
+    def test_primary_row_has_pace_marker_and_text(self):
+        r = self.mac.flyout_model("claude")["rows"][0]
+        self.assertTrue(r["primary"])
+        self.assertEqual(r["kind"], "bar")
+        self.assertIsNotNone(r["expected"])
+        self.assertTrue(r["left_txt"])
+
+    def test_value_row_for_api_providers(self):
+        r = self.mac.flyout_model("openrouter")["rows"][0]
+        self.assertEqual(r["kind"], "bar")
+        self.assertEqual(r["value"], "$0.71 of $10.00")
+
+    def test_high_usage_is_flagged(self):
+        self.assertTrue(self.mac.flyout_model("codex")["rows"][0]["bad"])
+
+
 if __name__ == "__main__":
     unittest.main()

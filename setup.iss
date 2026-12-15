@@ -1,4 +1,4 @@
-#define AppVer "0.3.0"
+#define AppVer "0.4.0"
 
 [Setup]
 AppName=QuotaBar

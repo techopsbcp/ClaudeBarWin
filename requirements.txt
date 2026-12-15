@@ -1,3 +1,4 @@
 Pillow>=10.0
 pystray>=0.19.5
 certifi
+sv-ttk>=2.6
