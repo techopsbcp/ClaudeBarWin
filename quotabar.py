@@ -2430,6 +2430,12 @@ def main():
         root.mainloop()
         return
 
+    def tray_action(k):  # pystray accepts only plain (icon, item) callables, so no default-arg lambdas
+        return lambda i, _: set_tray(k)
+
+    def tray_checked(k):
+        return lambda _: state["tray"] == k
+
     def tray_items():
         yield pystray.MenuItem(mt("menu.open"), lambda i, _: ui_queue.put("toggle"), default=True, visible=False)
         yield pystray.MenuItem(mt("menu.refresh"),
@@ -2437,8 +2443,8 @@ def main():
         yield pystray.Menu.SEPARATOR
         for key, name, _c in sorted(PROVIDERS, key=lambda it: it[1].lower()):
             if state["enabled"][key]:  # only connected providers can drive the tray number
-                yield pystray.MenuItem(mt("menu.tray", name), lambda i, _, k=key: set_tray(k), radio=True,
-                                       checked=lambda _, k=key: state["tray"] == k)
+                yield pystray.MenuItem(mt("menu.tray", name), tray_action(key), radio=True,
+                                       checked=tray_checked(key))
         yield pystray.Menu.SEPARATOR
         yield pystray.MenuItem(mt("menu.pin"), lambda i, _: toggle_tray_pin(), checked=lambda _: tray_pinned())
         yield pystray.MenuItem(mt("menu.autostart"), lambda i, _: toggle_autostart(),
