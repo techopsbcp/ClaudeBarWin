@@ -5,13 +5,17 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label (macos-latest is Apple silicon, macos-15-intel is Intel)"
+        default: macos-latest
 
 permissions:
   contents: write
 
 jobs:
   build:
-    runs-on: macos-latest   # Apple silicon (M-series) runner
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -34,7 +38,7 @@ jobs:
           pkill -x QuotaBar || true
       - uses: actions/upload-artifact@v4
         with:
-          name: QuotaBar-macOS-arm64
+          name: QuotaBar-macOS-${{ inputs.runner || 'macos-latest' }}
           path: dist/QuotaBar-macOS-*.zip
       - name: Attach to the release
         if: startsWith(github.ref, 'refs/tags/')
