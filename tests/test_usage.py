@@ -1,10 +1,15 @@
 import json
 import os
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-import claudebar as app
+import quotabar as app
+
+# Never let tests write to the real settings file of the person running them.
+core_mod = app
+core_mod.SETTINGS = os.path.join(tempfile.mkdtemp(), "settings.json")
 
 
 class UsageLogicTests(unittest.TestCase):
@@ -94,6 +99,7 @@ class ApiProviderTests(unittest.TestCase):
         rows = app.parse_nvidia({"data": [{"id": "a"}, {"id": "b"}]})
         self.assertEqual([r["value"] for r in rows][:2], ["Valid", "2"])
 
+    @unittest.skipUnless(sys.platform == "win32", "DPAPI is Windows-only")
     def test_key_roundtrip_dpapi(self):
         self.assertEqual(app.unprotect(app.protect("sk-test-123")), "sk-test-123")
 

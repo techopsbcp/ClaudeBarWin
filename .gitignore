@@ -13,7 +13,7 @@ selftest.py
 st.*
 t.*
 scr.*
-claudebar.log
+quotabar.log
 
 dist/
 build/

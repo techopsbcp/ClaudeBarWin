@@ -1,4 +1,4 @@
-"""ClaudeBar for Windows: Claude and ChatGPT usage in the system tray, Windows 11 flyout style.
+"""QuotaBar for Windows: Claude and ChatGPT usage in the system tray, Windows 11 flyout style.
 
 Left-click the tray icon for the flyout; right-click for the menu. The flyout has a tab per
 provider, the tray digits follow the provider picked in the menu (persisted), and each provider
@@ -13,6 +13,7 @@ chatgpt.com/backend-api/wham/usage.
 """
 import ctypes
 import ctypes.wintypes
+import getpass
 import json
 import os
 import queue
@@ -21,15 +22,27 @@ import subprocess
 import sys
 import threading
 import time
-import tkinter as tk
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-import winreg
 from datetime import datetime, timezone
 
-import pystray
+IS_WIN = sys.platform == "win32"
+IS_MAC = sys.platform == "darwin"
+# The Windows tray UI needs these; the macOS menu-bar app and the --once CLI do not.
+try:
+    import tkinter as tk
+except Exception:  # pragma: no cover - headless Python without Tk
+    tk = None
+try:
+    import winreg
+except ImportError:
+    winreg = None
+try:
+    import pystray
+except Exception:  # pragma: no cover - no tray backend available
+    pystray = None
 RES_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
 from PIL import Image, ImageDraw, ImageFont
@@ -51,7 +64,8 @@ CODEX_AUTH = os.path.join(os.environ.get("CODEX_HOME") or os.path.join(os.path.e
                           "auth.json")
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-APP_NAME = "ClaudeBarWin"
+APP_NAME = "QuotaBar"
+LEGACY_NAMES = ("ClaudeBarWin", "ClaudeBar")
 LANGS = ("ro", "en")
 
 # Graphite ramp (unslop tokens); Claude orange and ChatGPT green as the two brand accents
@@ -122,8 +136,21 @@ STAGE_TEXT = {"onTrack": SEC, "slightlyBehind": OK, "behind": OK, "farBehind": O
 
 def default_lang():
     try:
-        if (ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF) == 0x18:
-            return "ro"
+        if IS_WIN:
+            if (ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF) == 0x18:
+                return "ro"
+        else:
+            import locale
+            loc = (os.environ.get("LC_ALL") or os.environ.get("LANG") or (locale.getlocale()[0] or "")).lower()
+            if loc.startswith("ro"):
+                return "ro"
+            if IS_MAC:
+                out = subprocess.run(["defaults", "read", "-g", "AppleLanguages"], capture_output=True,
+                                     text=True, timeout=3).stdout
+                import re
+                m = re.search(r'"([^"]+)"', out or "")
+                if m and m.group(1).lower().startswith("ro"):
+                    return "ro"
     except Exception:
         pass
     return "en"
@@ -141,7 +168,14 @@ state = {
 }
 lock = threading.RLock()
 ui_queue = queue.Queue()
-SETTINGS = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME, "settings.json")
+def data_dir():
+    """Per-user app data root: %APPDATA% on Windows, ~/Library/Application Support on macOS."""
+    if IS_MAC:
+        return os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+    return os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), ".config")
+
+
+SETTINGS = os.path.join(data_dir(), APP_NAME, "settings.json")
 
 STRINGS = {
     "ro": {
@@ -190,7 +224,7 @@ STRINGS = {
         "row.requests": "Cereri incluse", "plan.usage_based": "Plată la consum",
         "setup.coming_soon_note": "Fără API public de consum: Windsurf, Perplexity, Microsoft Copilot, Amazon Q.",
         "menu.providers": "Provideri și autentificare...",
-        "setup.title": "Configurare ClaudeBar", "setup.heading": "Bine ai venit la ClaudeBar",
+        "setup.title": "Configurare QuotaBar", "setup.heading": "Bine ai venit la QuotaBar",
         "setup.description": "Activează un provider disponibil și autentifică-te. Urmează și alte integrări.",
         "setup.providers": "Provideri", "setup.language": "Limbă",
         "setup.signin_claude": "Autentificare Claude...", "setup.signin_codex": "Autentificare ChatGPT...",
@@ -249,7 +283,7 @@ STRINGS = {
         "row.requests": "Included requests", "plan.usage_based": "Usage-based",
         "setup.coming_soon_note": "No public usage API yet: Windsurf, Perplexity, Microsoft Copilot, Amazon Q.",
         "menu.providers": "Providers & sign-in...",
-        "setup.title": "ClaudeBar setup", "setup.heading": "Welcome to ClaudeBar",
+        "setup.title": "QuotaBar setup", "setup.heading": "Welcome to QuotaBar",
         "setup.description": "Enable a provider and connect it: sign in, add an API key, or connect a local app.",
         "setup.providers": "Providers", "setup.language": "Language",
         "setup.signin_claude": "Sign in to Claude...", "setup.signin_codex": "Sign in to ChatGPT...",
@@ -280,8 +314,7 @@ def default_path(key):
 
 
 def new_account_home(key):
-    root = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), APP_NAME,
-                        "accounts", key, uuid.uuid4().hex[:12])
+    root = os.path.join(data_dir(), APP_NAME, "accounts", key, uuid.uuid4().hex[:12])
     os.makedirs(root, exist_ok=False)
     return root
 
@@ -347,6 +380,48 @@ def init_settings():
         state["labels"][key] = {k: v for k, v in lab.items() if isinstance(k, str) and isinstance(v, str)}
 
 
+def migrate_legacy():
+    """Carry settings, saved accounts and the start-with-Windows entry over from QuotaBar(Win)."""
+    new = os.path.join(data_dir(), APP_NAME)
+    if os.path.exists(new):
+        return
+    for old_name in LEGACY_NAMES:
+        old = os.path.join(data_dir(), old_name)
+        if not os.path.isdir(old):
+            continue
+        try:
+            shutil.copytree(old, new)  # copy, never move: the old folder stays as a backup
+            sp = os.path.join(new, "settings.json")
+            with open(sp, encoding="utf-8") as f:
+                text = f.read()
+            # account paths inside settings.json point into the old folder (also in JSON-escaped form)
+            for a, b in ((old, new), (old.replace("\\", "\\\\"), new.replace("\\", "\\\\"))):
+                text = text.replace(a, b)
+            with open(sp, "w", encoding="utf-8") as f:
+                f.write(text)
+        except Exception:
+            pass
+        break
+
+
+def migrate_autostart():
+    """Windows: re-point the old start-with-Windows entry at this app."""
+    if not (IS_WIN and winreg):
+        return
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_READ | winreg.KEY_WRITE) as k:
+            for old_name in LEGACY_NAMES:
+                try:
+                    winreg.QueryValueEx(k, old_name)
+                except OSError:
+                    continue
+                winreg.DeleteValue(k, old_name)
+                winreg.SetValueEx(k, APP_NAME, 0, winreg.REG_SZ, autostart_cmd())
+    except OSError:
+        pass
+
+
+migrate_legacy()
 init_settings()
 
 
@@ -357,12 +432,31 @@ def http_json(url, headers=None, data=None):
         return json.loads(r.read().decode())
 
 
+CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
+
+
+def _keychain_claude(path):
+    """On macOS Claude Code stores its login in the Keychain; use it when the default file is absent."""
+    return IS_MAC and path == CRED and not os.path.exists(path)
+
+
 def load_creds(path):
+    if _keychain_claude(path):
+        out = subprocess.run(["security", "find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE, "-w"],
+                             capture_output=True, text=True, timeout=10)
+        if out.returncode != 0 or not out.stdout.strip():
+            raise FileNotFoundError(CLAUDE_KEYCHAIN_SERVICE)
+        return json.loads(out.stdout)
     with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 
 def save_creds(full, path):
+    if _keychain_claude(path):  # a rotated refresh token must be written back or the CLI login breaks
+        subprocess.run(["security", "add-generic-password", "-U", "-s", CLAUDE_KEYCHAIN_SERVICE,
+                        "-a", getpass.getuser(), "-w", json.dumps(full)], capture_output=True, timeout=10,
+                       check=True)
+        return
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(full, f)
@@ -451,10 +545,36 @@ def unprotect(blob):
     return _dpapi(ctypes.windll.crypt32.CryptUnprotectData, base64.b64decode(blob)).decode("utf-8")
 
 
+def keychain_get(service, account):
+    try:
+        out = subprocess.run(["security", "find-generic-password", "-s", service, "-a", account, "-w"],
+                             capture_output=True, text=True, timeout=10)
+        return out.stdout.strip() if out.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def keychain_set(service, account, value):
+    subprocess.run(["security", "add-generic-password", "-U", "-s", service, "-a", account, "-w", value],
+                   capture_output=True, timeout=10, check=True)
+
+
+def keychain_delete(service, account):
+    try:
+        subprocess.run(["security", "delete-generic-password", "-s", service, "-a", account],
+                       capture_output=True, timeout=10)
+    except Exception:
+        pass
+
+
 def get_api_key(key):
     """Stored (DPAPI-encrypted) key first, then the provider's environment variable."""
     blob = state["keys"].get(key)
-    if blob:
+    if blob and not IS_WIN:
+        val = keychain_get(APP_NAME, key)
+        if val:
+            return val
+    elif blob:
         try:
             return unprotect(blob)
         except Exception:
@@ -467,9 +587,20 @@ def get_api_key(key):
     return val
 
 
+def extend_path():
+    """Finder-launched apps get a minimal PATH; add the usual CLI locations."""
+    extra = ["/opt/homebrew/bin", "/usr/local/bin", os.path.expanduser("~/.local/bin"),
+             os.path.expanduser("~/.npm-global/bin"), os.path.expanduser("~/.claude/local")]
+    cur = os.environ.get("PATH", "").split(os.pathsep)
+    os.environ["PATH"] = os.pathsep.join(cur + [d for d in extra if d not in cur and os.path.isdir(d)])
+
+
 def detect_copilot_token():
     """Token the Copilot plugins already stored (apps.json / hosts.json), else `gh auth token`."""
-    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    if IS_WIN:
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
     for name in ("apps.json", "hosts.json"):
         try:
             with open(os.path.join(base, "github-copilot", name), encoding="utf-8") as f:
@@ -493,16 +624,22 @@ def set_api_key(key, value):
     value = (value or "").strip()
     with lock:
         if value:
-            state["keys"][key] = protect(value)
+            if IS_WIN:
+                state["keys"][key] = protect(value)
+            else:
+                keychain_set(APP_NAME, key, value)
+                state["keys"][key] = "keychain"  # marker only; the secret lives in the macOS Keychain
         else:
             state["keys"].pop(key, None)
+            if not IS_WIN:
+                keychain_delete(APP_NAME, key)
         reset_provider(key, state["selected"][key])
     save_settings()
 
 
 def api_headers(key):
     return {"Authorization": "Bearer " + get_api_key(key), "Accept": "application/json",
-            "User-Agent": "ClaudeBarWin"}
+            "User-Agent": "QuotaBar"}
 
 
 def money(v, cur="$"):
@@ -627,7 +764,10 @@ def poll_github_copilot(path):
 def cursor_session():
     """(cookie value, user id) built from Cursor's own local sign-in (read-only); nothing is stored."""
     import base64, sqlite3
-    base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
+    if IS_MAC:
+        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+    else:
+        base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
     db = os.path.join(base, "Cursor", "User", "globalStorage", "state.vscdb")
     if not os.path.isfile(db):
         raise FileNotFoundError(db)
@@ -665,7 +805,7 @@ def parse_cursor(usage, summary):
 def poll_cursor(path):
     cookie, uid = cursor_session()
     headers = {"Cookie": "WorkosCursorSessionToken=" + cookie, "Accept": "application/json",
-               "User-Agent": "ClaudeBarWin"}
+               "User-Agent": "QuotaBar"}
     usage = http_json(CURSOR_USAGE_URL + "?user=" + urllib.parse.quote(uid), headers)
     try:
         summary = http_json(CURSOR_SUMMARY_URL, headers)
@@ -712,7 +852,7 @@ def make_key_check(key):
     def poll(path):
         hdr = api_headers(key)
         if key == "gemini":  # Google takes the key in a header, not a bearer token
-            hdr = {"x-goog-api-key": get_api_key(key), "Accept": "application/json", "User-Agent": "ClaudeBarWin"}
+            hdr = {"x-goog-api-key": get_api_key(key), "Accept": "application/json", "User-Agent": "QuotaBar"}
         return parse_models(http_json(KEY_CHECK_URLS[key], hdr)), t("setup.connect"), ""
     return poll
 
@@ -1087,10 +1227,10 @@ def tooltip():
                 parts.append("%s: %s" % (name, t("error")))
         rows = state["providers"][tray_key()]["rows"]
         left = rows[0]["left"] if rows else None
-    text = " · ".join(parts) if parts else "ClaudeBar"
+    text = " · ".join(parts) if parts else "QuotaBar"
     if left is not None:
         text += " · reset %s" % fmt_td(left)
-    full = "ClaudeBar — " + text
+    full = "QuotaBar — " + text
     return full if len(full) <= 120 else full[:119] + "…"
 
 
@@ -1222,7 +1362,7 @@ class Popup:
             return
         except Exception:
             import traceback
-            with open(os.path.join(APP_DIR, "claudebar.log"), "a") as lf:
+            with open(os.path.join(APP_DIR, "quotabar.log"), "a") as lf:
                 lf.write(traceback.format_exc() + "\n")
         self.root.after(30, self._watch_click)
 
@@ -1932,7 +2072,7 @@ def _tray_key():
                 name = winreg.EnumKey(k, i)
                 with winreg.OpenKey(k, name) as sk:
                     try:
-                        if winreg.QueryValueEx(sk, "InitialTooltip")[0] == "ClaudeBar":
+                        if winreg.QueryValueEx(sk, "InitialTooltip")[0] == "QuotaBar":
                             return base + "\\" + name
                     except OSError:
                         pass
@@ -1974,7 +2114,7 @@ def promote_tray_icon():
                             tip = winreg.QueryValueEx(sk, "InitialTooltip")[0]
                         except OSError:
                             continue
-                        if tip != "ClaudeBar":
+                        if tip != "QuotaBar":
                             continue
                         try:
                             winreg.QueryValueEx(sk, "IsPromoted")
@@ -2013,6 +2153,7 @@ def fill_ctx(ctx):
 
 
 def main():
+    migrate_autostart()
     if "--once" in sys.argv:
         try:
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -2031,7 +2172,7 @@ def main():
         return
     shot = "--shot" in sys.argv
     if not shot:
-        ctypes.windll.kernel32.CreateMutexW(None, False, "ClaudeBarWinSingleton")
+        ctypes.windll.kernel32.CreateMutexW(None, False, "QuotaBarSingleton")
         if ctypes.windll.kernel32.GetLastError() == 183:
             return
     root = tk.Tk()
@@ -2081,7 +2222,7 @@ def main():
         pystray.MenuItem(mt("menu.providers"), lambda i, _: ui_queue.put("settings")),
         pystray.MenuItem(mt("menu.quit"), lambda i, _: (i.stop(), ui_queue.put("quit"))),
     )
-    icon = pystray.Icon(APP_NAME, make_icon(), "ClaudeBar", menu)
+    icon = pystray.Icon(APP_NAME, make_icon(), "QuotaBar", menu)
     icon_ref["icon"] = icon
     icon.run_detached()
     threading.Thread(target=poll_loop, daemon=True).start()

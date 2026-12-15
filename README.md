@@ -1,12 +1,23 @@
-# ClaudeBar for Windows
+# QuotaBar
 
-A lightweight Windows system-tray quota viewer for Claude and ChatGPT. Click the tray icon to open the flyout; choose a provider tab to see its usage and plan.
+QuotaBar shows your AI usage quotas (Claude, ChatGPT, GitHub Copilot, OpenRouter and more) in the Windows system tray or the macOS menu bar. Click it to see each provider's usage, plan and when it resets.
+
+> Formerly **ClaudeBar**. The first run moves your old settings, saved accounts and start-with-Windows entry to QuotaBar automatically; the old folder is left in place as a backup.
 
 ![Claude usage in English](assets/screenshot.png)
 
 ![ChatGPT usage in English](assets/screenshot-chatgpt.png)
 
 ![First-run provider catalogue](assets/provider-catalog.png)
+
+## Platforms
+
+| Platform | Status | Download |
+|---|---|---|
+| Windows 10/11 | Stable, tested on a real PC | `QuotaBar-Setup-<version>.exe` from [Releases](../../releases) |
+| macOS 12+ (Apple silicon, M1 and newer) | **Experimental**: built and smoke-tested in CI, not yet confirmed on a real Mac | `QuotaBar-macOS-arm64.zip` from [Releases](../../releases) |
+
+Both builds share the same core (`quotabar.py`) for polling, parsing and credentials; only the tray/menu-bar front end differs. Screenshots above are the Windows flyout. The macOS version is a native menu-bar item with a dropdown menu.
 
 ## Features
 
@@ -34,52 +45,44 @@ A lightweight Windows system-tray quota viewer for Claude and ChatGPT. Click the
 - Python 3.10 or later (tested with Python 3.14).
 - A signed-in Claude account with Claude Code credentials and/or a signed-in Codex CLI account.
 
-ClaudeBar reads Claude Code credentials from `%USERPROFILE%\.claude\.credentials.json`. When Claude rotates an OAuth token, ClaudeBar updates that selected credentials file atomically.
+Claude credentials are read from `~/.claude/.credentials.json` on Windows, or from the macOS Keychain item `Claude Code-credentials` on a Mac. When Claude rotates an OAuth token, QuotaBar writes it back to the same place so the Claude CLI keeps working.
 
-ChatGPT credentials are read from `%USERPROFILE%\.codex\auth.json` (or `%CODEX_HOME%\auth.json`). This file is read-only to ClaudeBar; sign in or refresh it with `codex login`.
+ChatGPT credentials are read from `~/.codex/auth.json` (or `$CODEX_HOME/auth.json`). This file is read-only to QuotaBar; sign in or refresh it with `codex login`.
+
+## Install
+
+**Windows:** run `QuotaBar-Setup-<version>.exe`. The installer is unsigned, so SmartScreen will warn: choose *More info, Run anyway*. If ClaudeBar is installed it is replaced and its settings carried over.
+
+**macOS (Apple silicon):** unzip `QuotaBar-macOS-arm64.zip`, drag `QuotaBar.app` to Applications, then right-click it and choose **Open** the first time (the app is ad-hoc signed, not notarised). If macOS still refuses, run `xattr -cr /Applications/QuotaBar.app`. The menu-bar item appears at the top right; there is no Dock icon.
 
 ## Run from source
+
+Windows:
 
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-python .\claudebar.py
+python .\quotabar.py
 ```
 
-Use the tray context menu to enable **Start with Windows**. For a quick connectivity check, run `python .\claudebar.py --once` in a terminal.
+macOS:
 
-On first launch, choose Claude and/or ChatGPT and use **Sign in** to open the Claude Code or Codex CLI login flow in a separate terminal. Install the relevant CLI first and complete its normal browser/device authorization. Reopen **Providers & sign-in...** from the tray menu to change providers later. The catalogue also lists Gemini, GitHub Copilot, Cursor, Windsurf, Perplexity, Grok, DeepSeek, Mistral, OpenRouter, Microsoft Copilot, Amazon Q, Cohere, and Ollama as **Coming soon**. They will only become selectable after a real login and usage adapter is implemented. ClaudeBar does not import browser cookies. API keys are entered by you or read from the environment variables above. The only other credentials it reads are Cursor's and GitHub Copilot's own local sign-in, read-only and never copied into settings.
-
-## API-key providers
-
-OpenRouter, DeepSeek, NVIDIA Build, Gemini, Grok, Mistral, Cohere and GitHub Copilot use a key or token instead of a CLI login. They are off by default. In **Providers & sign-in...**, tick the provider and choose **API key...**; the key is encrypted with Windows DPAPI (tied to your Windows user) in `%APPDATA%\ClaudeBarWin\settings.json`. Alternatively set `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `NVIDIA_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `COHERE_API_KEY` or `GH_TOKEN` in the environment. Cursor and Ollama need no key: choose **Connect**. Use the account row in the flyout to change or remove a key. A provider with only a balance (DeepSeek, NVIDIA) shows values instead of a bar and does not drive the tray percentage.
-
-## Account selection
-
-The account row below the provider tabs shows the detected email address when available. Click it to switch accounts or choose **Sign in to another account...**. ClaudeBar starts the provider's regular CLI login in a separate credential home, so adding an account does not overwrite the currently selected account. ClaudeBar stores account paths and detected email labels in `%APPDATA%\ClaudeBarWin\settings.json`; it does **not** copy tokens into settings or send credentials to a third party. Account credential files stay under the current Windows user's profile. Removing an account from the list does not delete its credential directory.
-
-To sign into another account, use the account picker; ClaudeBar opens `claude auth login --claudeai` or `codex login` with an isolated credential directory and selects the account once login finishes. Do not share or commit credential files.
-
-## Data and privacy
-
-- Claude quota is fetched from Anthropic's OAuth usage/profile endpoints.
-- ChatGPT quota is fetched from `chatgpt.com/backend-api/wham/usage`, using the local Codex OAuth token.
-- OpenRouter, DeepSeek and NVIDIA keys are sent only to `openrouter.ai`, `api.deepseek.com` and `integrate.api.nvidia.com` respectively.
-- Credentials and usage remain on the local machine apart from requests to those providers.
-- No analytics, telemetry, or cloud sync is included.
-- `.gitignore` excludes local virtual environments, logs, and scratch artifacts. Never commit account credentials, access tokens, or private usage exports.
-
-## Notes
-
-The provider quota endpoints and local CLI credential formats are not public stable APIs and may change. ClaudeBar does not change a subscription or quota. Usage pacing is a projection from the current snapshot, not a provider guarantee.
-
-## Development checks
-
-```powershell
-python -m py_compile .\claudebar.py
-python .\claudebar.py --once
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements-mac.txt
+python quotabar_mac.py
 ```
+
+`python quotabar.py --once` (any platform) prints every enabled provider once, for a quick connectivity check. Build locally with `scripts/build-mac.sh` (macOS) or the PyInstaller command in `.github/workflows/`.
+
+## Providers and sign-in
+
+On first launch, choose the providers you use. Claude and ChatGPT sign in through the Claude Code or Codex CLI login flow (install the CLI first). Reopen **Providers & sign-in...** from the tray menu (Windows) or the **Providers** submenu (macOS) to change them later. QuotaBar does not import browser cookies. The only credentials it reads besides your own API keys are the local sign-ins of Claude Code, Codex, Cursor and GitHub Copilot, read-only except for the Claude token rotation described above.
+
+### API-key providers
+
+OpenRouter, DeepSeek, NVIDIA Build, Gemini, Grok, Mistral, Cohere and GitHub Copilot use a key or token instead of a CLI login. They are off by default. Enter the key in the providers dialog (Windows) or **API keys** submenu (macOS). On Windows the key is encrypted with DPAPI inside `%APPDATA%\QuotaBar\settings.json`; on macOS it is stored in the Keychain (service `QuotaBar`). Alternatively set `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `NVIDIA_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `COHERE_API_KEY` or `GH_TOKEN` in the environment (on macOS, apps started from Finder do not see shell variables, so prefer the menu). Cursor and Ollama need no key. A provider with only a balance (DeepSeek, NVIDIA) shows values instead of a bar and does not drive the tray percentage.
 
 For a walkthrough in a clean Windows 10/11 virtual machine, see [VM-TEST.md](VM-TEST.md).
 
@@ -89,7 +92,7 @@ Released under the [MIT License](LICENSE). Copyright (c) 2026 Blu Capital Partne
 
 ---
 
-# ClaudeBar pentru Windows
+# QuotaBar
 
 Un vizualizator de cote pentru Claude și ChatGPT, în zona de notificări Windows. Apasă pe iconița aplicației pentru a deschide panoul și selectează furnizorul dorit.
 
@@ -112,10 +115,10 @@ Necesită Windows 10/11 și Python 3.10 sau mai nou.
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-python .\claudebar.py
+python .\quotabar.py
 ```
 
-ClaudeBar citește autentificarea Claude din `%USERPROFILE%\.claude\.credentials.json` și autentificarea ChatGPT din `%USERPROFILE%\.codex\auth.json` (sau `%CODEX_HOME%\auth.json`). La adăugarea altui cont, autentificarea CLI rulează într-un director separat, astfel încât contul existent să nu fie suprascris. Aplicația salvează local căile conturilor și adresele de e-mail detectate, dar nu salvează tokenurile în setări și nu trimite date către terți. Eliminarea din listă nu șterge directorul de autentificare.
+QuotaBar citește autentificarea Claude din `%USERPROFILE%\.claude\.credentials.json` și autentificarea ChatGPT din `%USERPROFILE%\.codex\auth.json` (sau `%CODEX_HOME%\auth.json`). La adăugarea altui cont, autentificarea CLI rulează într-un director separat, astfel încât contul existent să nu fie suprascris. Aplicația salvează local căile conturilor și adresele de e-mail detectate, dar nu salvează tokenurile în setări și nu trimite date către terți. Eliminarea din listă nu șterge directorul de autentificare.
 
 La prima pornire, alege Claude și/sau ChatGPT și folosește butoanele de autentificare pentru a deschide login-ul Claude Code sau Codex într-o fereastră de terminal. Instalează CLI-ul necesar și finalizează autorizarea normală în browser/dispozitiv. Setările providerilor pot fi redeschise ulterior din meniul iconiței. Catalogul include și Gemini, GitHub Copilot, Cursor, Windsurf, Perplexity, Grok, DeepSeek, Mistral, OpenRouter, Microsoft Copilot, Amazon Q, Cohere și Ollama, marcate „În pregătire” până când există integrări reale pentru login și cote.
 
