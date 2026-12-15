@@ -64,6 +64,7 @@ PROVIDERS = [("claude", "Claude", ACCENT), ("codex", "ChatGPT", GPT),
              ("openrouter", "OpenRouter", "#c8ff00"), ("deepseek", "DeepSeek", "#4d6bfe"),
              ("nvidia", "NVIDIA Build", "#76b900")]
 # API-key providers: no CLI login; the key is stored per Windows user (DPAPI) or read from an env var.
+TAB_NAMES = {"nvidia": "NVIDIA"}  # shorter names on the flyout tabs
 API_PROVIDERS = {"openrouter": "OPENROUTER_API_KEY", "deepseek": "DEEPSEEK_API_KEY",
                  "nvidia": "NVIDIA_API_KEY"}
 OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
@@ -1062,6 +1063,8 @@ class Popup:
         pct_lbl = tk.Label(row, text=("  %.0f%%" % used) if used is not None else "",
                            bg=PANEL, fg=SEC if selected else MUTED, font=(FONT, 9))
         pct_lbl.pack(side="left")
+        if not selected:
+            self._tab_pcts.append(pct_lbl)
         tk.Frame(box, bg=color if selected else PANEL, height=2).pack(fill="x", pady=(5, 0))
         for x in (box, row, logo_lbl, name_lbl, pct_lbl):
             x.bind("<Button-1>", lambda e, k=key: self.set_view(k))
@@ -1085,12 +1088,17 @@ class Popup:
         self._tab_images = {}
         color = ACCENT
         compact = sum(1 for k, _n, _c in PROVIDERS if state["enabled"][k]) > 2
+        self._tab_pcts = []
         for key, name, brand in PROVIDERS:
             if not state["enabled"][key]:
                 continue
-            self.tab(tabs, key, name, brand, key == view, provs[key], compact)
+            self.tab(tabs, key, TAB_NAMES.get(key, name), brand, key == view, provs[key], compact)
             if key == view:
                 color = brand
+        tabs.update_idletasks()
+        if tabs.winfo_reqwidth() > inner:  # still too wide: drop the percentages of unselected tabs
+            for lbl in self._tab_pcts:
+                lbl.pack_forget()
         p = provs[view]
         acct = tk.Frame(body, bg=PANEL)
         acct.pack(fill="x", pady=(7, 0))
@@ -1700,6 +1708,8 @@ def main():
     popup_ref["popup"] = popup
     if shot:
         refresh()
+        if "--view" in sys.argv:  # dev aid: render a specific provider tab
+            popup.view = sys.argv[sys.argv.index("--view") + 1]
         popup.show()
         out = sys.argv[sys.argv.index("--shot") + 1]
 
