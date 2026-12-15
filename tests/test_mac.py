@@ -102,5 +102,19 @@ class LegacyMigrationTests(unittest.TestCase):
             self.assertTrue(os.path.isdir(old))  # old folder kept as a backup
 
 
+class TlsTests(unittest.TestCase):
+    def test_ssl_context_verifies_certificates(self):
+        import ssl
+        ctx = core.ssl_context()
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+
+    def test_urlerror_is_reported_by_its_cause(self):
+        import ssl
+        import urllib.error
+        e = urllib.error.URLError(ssl.SSLCertVerificationError("bad"))
+        self.assertEqual(core.provider_error("claude", e), ("err_conn", "SSLCertVerificationError"))
+
+
 if __name__ == "__main__":
     unittest.main()

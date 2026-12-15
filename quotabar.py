@@ -426,9 +426,31 @@ init_settings()
 
 
 # ---------------- API ----------------
+_SSL_CTX = None
+
+
+def ssl_context():
+    """TLS context with real root certificates. A PyInstaller-built Python on macOS ships none, so
+    every HTTPS call would fail with URLError; use certifi's bundle, else the system one."""
+    global _SSL_CTX
+    if _SSL_CTX is None:
+        import ssl
+        cafile = None
+        try:
+            import certifi
+            cafile = certifi.where()
+        except Exception:
+            for cand in ("/etc/ssl/cert.pem", "/private/etc/ssl/cert.pem"):
+                if os.path.isfile(cand):
+                    cafile = cand
+                    break
+        _SSL_CTX = ssl.create_default_context(cafile=cafile)
+    return _SSL_CTX
+
+
 def http_json(url, headers=None, data=None):
     req = urllib.request.Request(url, headers=headers or {}, data=data)
-    with urllib.request.urlopen(req, timeout=15) as r:
+    with urllib.request.urlopen(req, timeout=15, context=ssl_context()) as r:
         return json.loads(r.read().decode())
 
 
@@ -1089,6 +1111,13 @@ def poll_codex(path):
     return rows, PLAN_NAMES.get(plan, plan.capitalize()), data.get("email") or ""
 
 
+def conn_name(e):
+    """Name the real cause of a URLError (e.g. SSLCertVerificationError) instead of just 'URLError'."""
+    reason = getattr(e, "reason", None)
+    return type(reason).__name__ if isinstance(e, urllib.error.URLError) and reason is not None \
+        else type(e).__name__
+
+
 def provider_error(key, e):
     if key == "github-copilot":
         if isinstance(e, KeyError) or (isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404)):
@@ -1105,7 +1134,7 @@ def provider_error(key, e):
             return ("err_key_invalid", e.code) if e.code in (401, 403) else ("err_api", e.code)
         if isinstance(e, KeyError):
             return ("err_key_missing", API_PROVIDERS[key])
-        return ("err_conn", type(e).__name__)
+        return ("err_conn", conn_name(e))
     if isinstance(e, urllib.error.HTTPError):
         if key == "codex" and e.code in (401, 403):
             return ("err_codex_token",)
@@ -1114,7 +1143,7 @@ def provider_error(key, e):
         return ("err_api", e.code)
     if isinstance(e, (KeyError, FileNotFoundError)):
         return ("err_codex_auth",) if key == "codex" else ("err_claude_auth",)
-    return ("err_conn", type(e).__name__)
+    return ("err_conn", conn_name(e))
 
 
 def error_text(err):
