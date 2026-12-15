@@ -1740,7 +1740,9 @@ def show_provider_settings(root, initial=False):
     win._provider_images = []
     grid = tk.Frame(body, bg=PANEL)
     grid.pack(fill="x")
-    live = [item for item in PROVIDER_CATALOG if item[4]]
+    # enabled providers first, then the rest; each group alphabetical (order fixed when the dialog opens)
+    live = sorted((item for item in PROVIDER_CATALOG if item[4]),
+                  key=lambda it: (not state["enabled"][it[0]], it[1].lower()))
     for i, (key, name, _logo, _color, _supported) in enumerate(live):
         row = tk.Frame(grid, bg=PANEL)
         row.grid(row=i // 2, column=i % 2, sticky="ew", padx=(0, 14), pady=(8, 0))
