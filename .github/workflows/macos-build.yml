@@ -1,0 +1,43 @@
+name: macOS build
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14   # Apple silicon (M-series)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements-mac.txt
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      - name: "Core smoke test (no credentials, every provider must fail cleanly)"
+        run: python quotabar.py --once
+      - name: Menu smoke test
+        run: python quotabar_mac.py --self-test
+      - name: Build QuotaBar.app
+        run: ./scripts/build-mac.sh
+      - name: Launch the built app for a few seconds
+        run: |
+          open dist/QuotaBar.app
+          sleep 8
+          pgrep -x QuotaBar && echo "app is running" || (echo "app did not stay running"; exit 1)
+          pkill -x QuotaBar || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuotaBar-macOS-arm64
+          path: dist/QuotaBar-macOS-*.zip
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.ref_name }}" dist/QuotaBar-macOS-*.zip --clobber

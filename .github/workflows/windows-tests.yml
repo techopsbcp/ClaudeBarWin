@@ -13,5 +13,5 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install -r requirements.txt
-      - run: python -m py_compile claudebar.py
+      - run: python -m py_compile quotabar.py quotabar_mac.py
       - run: python -m unittest discover -s tests -v
