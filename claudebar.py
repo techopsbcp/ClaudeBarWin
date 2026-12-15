@@ -1294,7 +1294,8 @@ class Popup:
 
         # --- tabs
         y = 16
-        keys = [(k, n, col) for k, n, col in PROVIDERS if state["enabled"][k]]
+        keys = sorted(((k, n, col) for k, n, col in PROVIDERS if state["enabled"][k]),
+                      key=lambda it: it[1].lower())  # tabs are alphabetical
         compact = len(keys) > 2
         rh = max(18, f10.metrics("linespace"))
         tabs = []
@@ -1994,7 +1995,7 @@ def fill_ctx(ctx):
     ctx.add_command(label=("✓ " if tray_pinned() else "    ") + t("menu.pin"), command=toggle_tray_pin)
     ctx.add_command(label=("✓ " if autostart_on() else "    ") + t("menu.autostart"), command=toggle_autostart)
     ctx.add_separator()
-    for key, name, _c in PROVIDERS:
+    for key, name, _c in sorted(PROVIDERS, key=lambda it: it[1].lower()):
         ctx.add_command(label=("● " if state["tray"] == key else "    ") + t("menu.tray", name),
                         command=lambda k=key: set_tray(k))
     ctx.add_separator()
