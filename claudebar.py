@@ -960,7 +960,6 @@ class Popup:
 
     def show(self):
         _dismiss_overflow()
-        self._max_h = 0
         w = tk.Toplevel(self.root)
         self.win = w
         w.overrideredirect(True)
@@ -969,8 +968,7 @@ class Popup:
         w.configure(bg=PANEL)
         w.bind("<FocusOut>", lambda e: self.root.after(200, self._maybe_hide))
         w.bind("<Escape>", lambda e: self.hide(force=False))
-        self.build()
-        self.place()
+        self.mount()
         w.update_idletasks()
         dwm_style(ctypes.windll.user32.GetParent(w.winfo_id()) or w.winfo_id())
         _grab_foreground(w)
@@ -1025,140 +1023,249 @@ class Popup:
         if self.win is not None and self.win.focus_displayof() is None and not getattr(self, "menu_open", False):
             self.hide(force=False)
 
-    def place(self):
+    def _apply_size(self, h):
         w = self.win
-        w.update_idletasks()
-        # never shrink below the tallest view seen, so the top edge does not jump between tabs
-        h = self._max_h = max(getattr(self, "_max_h", 0), w.winfo_reqheight())
         rect = ctypes.wintypes.RECT()
         ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0)
+        self.h = h
         self.pos = (rect.right - self.W - 12, rect.bottom - h - 12)
         w.geometry("%dx%d+%d+%d" % (self.W, h, self.pos[0], self.pos[1]))
 
-    def redraw(self):
-        """Double-buffered rebuild: the new content is built in a layer under the old one and swapped in
-        a single step, so tab switches (and the 60 s refresh) never show a blank or half-built frame."""
-        w = self.win
-        if w is None:
-            return
-        self._guard_until = time.time() + 0.5  # clicked widgets get destroyed; do not auto-close meanwhile
-        old = [c for c in w.winfo_children()]
-        layer = tk.Frame(w, bg=PANEL)
-        try:
-            layer.place(x=0, y=0, relwidth=1, relheight=1)
-            layer.lower()
-            self.build(layer)
-            layer.update_idletasks()
-            need = layer.winfo_reqheight()
-            h = self._max_h = max(getattr(self, "_max_h", 0), need)
-            if h != w.winfo_height():
-                rect = ctypes.wintypes.RECT()
-                ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0)
-                self.pos = (rect.right - self.W - 12, rect.bottom - h - 12)
-                w.geometry("%dx%d+%d+%d" % (self.W, h, self.pos[0], self.pos[1]))
-            layer.tkraise()
-            for c in old:
-                c.destroy()
-            layer.place_forget()  # hand the layer back to normal packing so it fills the window
-            layer.pack(fill="both", expand=True)
-            w.update()
-        except tk.TclError:
-            return
-        if self.win is w and not self.pinned:
-            try:
-                _grab_foreground(w)
-            except tk.TclError:
-                pass
+    # The flyout is drawn on ONE canvas. Switching tab or refreshing data clears and redraws canvas items
+    # in a single event-loop step; Tk paints a canvas through an off-screen buffer, so no half-built or
+    # blank frame is ever shown (separate child widgets cannot be painted atomically on Windows).
+    def _font(self, name):
+        import tkinter.font as tkfont
+        cache = self.__dict__.setdefault("_fonts", {})
+        if name not in cache:
+            fam, size, weight = {
+                "9": (FONT, 9, "normal"), "10": (FONT, 10, "normal"), "10b": (FONT, 10, "bold"),
+                "d22": (DISPLAY, 22, "normal"), "d18": (DISPLAY, 18, "normal"), "ic": (ICONFONT, 11, "normal"),
+            }[name]
+            cache[name] = tkfont.Font(family=fam, size=size, weight=weight)
+        return cache[name]
 
-    def set_view(self, key):
-        if self.view != key:
-            self.view = key
-            self.root.after_idle(self.redraw)  # leave the click handler before destroying its widgets
-
-    def tab(self, parent, key, name, color, selected, prov, compact=False):
-        from PIL import ImageTk
-        box = tk.Frame(parent, bg=PANEL)
-        box.pack(side="left", padx=(0, 12 if compact else 18))
-        row = tk.Frame(box, bg=PANEL)
-        row.pack()
-        logo = ImageTk.PhotoImage(provider_logo(key, 18))
-        self._tab_images[key] = logo
-        logo_lbl = tk.Label(row, image=logo, bg=PANEL)
-        logo_lbl.pack(side="left", padx=(0, 6))
-        # with 3+ tabs only the selected one shows its name, so the row never overflows the flyout
-        name_lbl = tk.Label(row, text=name if (selected or not compact) else "", bg=PANEL,
-                            fg=FG if selected else SEC, font=(FONT, 10, "bold" if selected else "normal"))
-        if selected or not compact:
-            name_lbl.pack(side="left")
-        used = prov["rows"][0]["used"] if prov["rows"] else None
-        pct_lbl = tk.Label(row, text=("  %.0f%%" % used) if used is not None else "",
-                           bg=PANEL, fg=SEC if selected else MUTED, font=(FONT, 9))
-        pct_lbl.pack(side="left")
-        if not selected:
-            self._tab_pcts.append(pct_lbl)
-        tk.Frame(box, bg=color if selected else PANEL, height=2).pack(fill="x", pady=(5, 0))
-        for x in (box, row, logo_lbl, name_lbl, pct_lbl):
-            x.bind("<Button-1>", lambda e, k=key: self.set_view(k))
-            x.configure(cursor="hand2")
-
-    def build(self, parent=None):
+    def _snapshot(self):
         with lock:
-            up = state["updated"]
-            view = self.view if state["enabled"].get(self.view) else next(
-                (k for k, _n, _c in PROVIDERS if state["enabled"][k]), self.view)
-            self.view = view
+            enabled = [k for k, _n, _c in PROVIDERS if state["enabled"][k]]
+            if self.view not in enabled and enabled:
+                self.view = enabled[0]
             provs = {k: {"rows": list(p["rows"]), "error": p["error"], "plan": p["plan"],
                          "account": p["account"], "path": p["path"] or state["selected"][k]}
                      for k, p in state["providers"].items()}
-        w = parent or self.win
-        inner = self.W - 40
-        body = tk.Frame(w, bg=PANEL)
-        body.pack(fill="both", expand=True, padx=20, pady=(16, 0))
-        tabs = tk.Frame(body, bg=PANEL)
-        tabs.pack(fill="x")
-        self._tab_images = {}
-        color = ACCENT
-        compact = sum(1 for k, _n, _c in PROVIDERS if state["enabled"][k]) > 2
-        self._tab_pcts = []
-        for key, name, brand in PROVIDERS:
-            if not state["enabled"][key]:
-                continue
-            self.tab(tabs, key, TAB_NAMES.get(key, name), brand, key == view, provs[key], compact)
-            if key == view:
-                color = brand
-        tabs.update_idletasks()
-        if tabs.winfo_reqwidth() > inner:  # still too wide: drop the percentages of unselected tabs
-            for lbl in self._tab_pcts:
-                lbl.pack_forget()
+            return state["updated"], provs
+
+    def _draw(self, c, view, up, provs, total=None):
+        """Draw one provider view on canvas c; returns the total height in pixels."""
+        from PIL import ImageTk
+        W, x0 = self.W, 20
+        inner = W - 2 * x0
+        f9, f10, f10b = self._font("9"), self._font("10"), self._font("10b")
+        keep = self._img_keep
+        hand = lambda tag: (c.tag_bind(tag, "<Enter>", lambda e: c.configure(cursor="hand2")),
+                            c.tag_bind(tag, "<Leave>", lambda e: c.configure(cursor="")))
+
+        # --- tabs
+        y = 16
+        keys = [(k, n, col) for k, n, col in PROVIDERS if state["enabled"][k]]
+        compact = len(keys) > 2
+        rh = max(18, f10.metrics("linespace"))
+        tabs = []
+        for key, name, brand in keys:
+            sel = key == view
+            show_name = sel or not compact
+            label = TAB_NAMES.get(key, name) if show_name else ""
+            rows = provs[key]["rows"]
+            pct = ("  %.0f%%" % rows[0]["used"]) if rows and rows[0]["used"] is not None else ""
+            tabs.append([key, brand, sel, label, pct])
+
+        def widths(drop):
+            out = []
+            for key, brand, sel, label, pct in tabs:
+                nm = (f10b if sel else f10).measure(label) + 6 if label else 0
+                pc = 0 if (drop and not sel) else f9.measure(pct)
+                out.append(18 + (nm and nm) + pc)
+            return out
+        gap = 12 if compact else 18
+        drop = sum(widths(False)) + gap * (len(tabs) - 1) > inner
+        ws = widths(drop)
+        x = x0
+        for (key, brand, sel, label, pct), bw in zip(tabs, ws):
+            tag = "tab_" + key
+            c.create_rectangle(x, y, x + bw, y + rh + 7, fill=PANEL, outline="", tags=(tag,))
+            logo = ImageTk.PhotoImage(provider_logo(key, 18))
+            keep.append(logo)
+            c.create_image(x, y + rh / 2, image=logo, anchor="w", tags=(tag,))
+            tx = x + 18
+            if label:
+                c.create_text(tx + 6, y + rh / 2, text=label, anchor="w", fill=FG if sel else SEC,
+                              font=f10b if sel else f10, tags=(tag,))
+                tx += 6 + (f10b if sel else f10).measure(label)
+            if pct and not (drop and not sel):
+                c.create_text(tx, y + rh / 2 + 1, text=pct, anchor="w", fill=SEC if sel else MUTED,
+                              font=f9, tags=(tag,))
+            if sel:
+                c.create_rectangle(x, y + rh + 5, x + bw, y + rh + 7, fill=brand, outline="")
+            c.tag_bind(tag, "<Button-1>", lambda e, k=key: self.set_view(k))
+            hand(tag)
+            x += bw + gap
+        color = next((col for k, _n, col in keys if k == view), ACCENT)
+        y += rh + 7
+
+        # --- account row
         p = provs[view]
-        acct = tk.Frame(body, bg=PANEL)
-        acct.pack(fill="x", pady=(7, 0))
-        acct_txt = tk.Label(acct, text=shorten(account_label(view, p["path"])) + "  ▾", bg=PANEL, fg=SEC,
-                            font=(FONT, 9), cursor="hand2")
-        acct_txt.pack(side="left")
-        acct_txt.bind("<Button-1>", lambda e, k=view: self.open_account_menu(e, k))
+        y += 7
+        ah = f9.metrics("linespace")
+        c.create_text(x0, y, text=shorten(account_label(view, p["path"])) + "  \u25be", anchor="nw", fill=SEC,
+                      font=f9, tags=("acct",))
+        c.tag_bind("acct", "<Button-1>", lambda e, k=view: self.open_account_menu(e, k))
+        hand("acct")
         if p["plan"]:
-            tk.Label(acct, text=p["plan"], bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="right")
+            c.create_text(W - x0, y, text=p["plan"], anchor="ne", fill=MUTED, font=f9)
+        y += ah
+
+        # --- usage rows
+        def rtl(items, yy, font):
+            """Right-aligned texts laid out from the right edge: items = [(text, fill)] rightmost first."""
+            xr = W - x0
+            for text, fill in items:
+                if text:
+                    c.create_text(xr, yy, text=text, anchor="ne", fill=fill, font=font)
+                    xr -= font.measure(text) + 8
         for i, r in enumerate(p["rows"]):
-            self.block(body, r, inner, primary=(i == 0), color=color)
+            primary = i == 0
+            lab = t(r["label"][1]) if r["used"] is None and isinstance(r["label"], tuple) else row_label(r)
+            if r["used"] is None:
+                y += 24 if primary else 12
+                vf = self._font("d18") if primary else f10
+                c.create_text(x0, y + (vf.metrics("linespace") - f9.metrics("linespace")) / 2, text=lab, anchor="nw",
+                              fill=SEC, font=f9)
+                c.create_text(W - x0, y, text=r.get("value", ""), anchor="ne", fill=FG, font=vf)
+                y += vf.metrics("linespace")
+                if r.get("detail"):
+                    y += 2
+                    c.create_text(x0, y, text=r["detail"], anchor="nw", fill=MUTED, font=f9)
+                    y += f9.metrics("linespace")
+                continue
+            pace = r["pace"]
+            fill = BAD if r["used"] >= 90 else color
+            left_txt, right_txt = pace_text(pace)
+            dcol = STAGE_TEXT[pace["stage"]] if pace else SEC
+            local = r["resets_at"].astimezone() if r["resets_at"] else None
+            zi = t("days_short")[local.weekday()] if local else ""
+            when = "%s %s" % (zi, local.strftime("%H:%M")) if local else ""
+            y += 24 if primary else 16
+            c.create_text(x0, y, text=lab, anchor="nw", fill=SEC, font=f9)
+            if primary:
+                resets = t("resets_in", fmt_td(r["left"])) if r["left"] is not None else ""
+                rtl([(r.get("value", ""), MUTED), (resets, MUTED)], y, f9)
+                y += f9.metrics("linespace") + 4
+                big = self._font("d22")
+                c.create_text(x0, y, text="%.0f%%" % r["used"], anchor="nw", fill=FG, font=big)
+                if left_txt:
+                    c.create_text(W - x0, y + 10, text=left_txt, anchor="ne", fill=dcol, font=f10)
+                y += big.metrics("linespace") + 8
+                bar_h = 8
+            else:
+                rtl([(r.get("value", ""), MUTED), ("%.0f%%" % r["used"], FG)], y, f10 if not r.get("value") else f9)
+                y += f10.metrics("linespace") + 8
+                bar_h = 4
+            c.create_rectangle(x0, y + 4, x0 + inner, y + 4 + bar_h, fill=TRACK, outline="")
+            if r["used"] > 0:
+                c.create_rectangle(x0, y + 4, x0 + max(2, inner * min(r["used"], 100) / 100), y + 4 + bar_h,
+                                   fill=fill, outline="")
+            if pace:
+                mx = x0 + min(max(inner * pace["expected"] / 100, 1), inner - 1)
+                c.create_line(mx, y, mx, y + bar_h + 8, fill=FG, width=2)
+            y += bar_h + 8 + 4
+            if primary:
+                if right_txt:
+                    c.create_text(x0, y, text=right_txt, anchor="nw", fill=MUTED, font=f9)
+                if pace:
+                    c.create_text(W - x0, y, text=t("expected", round(pace["expected"])), anchor="ne",
+                                  fill=MUTED, font=f9)
+            else:
+                if left_txt:
+                    c.create_text(x0, y, text=left_txt, anchor="nw", fill=dcol, font=f9)
+                if r["left"] is not None:
+                    c.create_text(W - x0, y, text=t("resets_at", when), anchor="ne", fill=MUTED, font=f9)
+            y += f9.metrics("linespace")
         if not p["rows"] and not p["error"]:
-            tk.Label(body, text=t("no_data"), bg=PANEL, fg=MUTED,
-                     font=(FONT, 9)).pack(anchor="w", pady=(20, 0))
+            c.create_text(x0, y + 20, text=t("no_data"), anchor="nw", fill=MUTED, font=f9)
+            y += 20 + f9.metrics("linespace")
         if p["error"]:
-            tk.Label(body, text=error_text(p["error"]), bg=PANEL, fg=WARN, font=(FONT, 9), wraplength=inner,
-                     justify="left").pack(fill="x", pady=(16, 0))
-        tk.Frame(body, bg=PANEL, height=20).pack()
-        tk.Frame(w, bg=BORDER, height=1).pack(fill="x")
-        foot = tk.Frame(w, bg=PANEL)
-        foot.pack(fill="x", padx=20, pady=12)
-        tk.Label(foot, text=t("updated", up.strftime("%H:%M") if up else "--:--"), bg=PANEL, fg=MUTED,
-                 font=(FONT, 9)).pack(side="left")
-        gear = tk.Label(foot, text="\ue713", bg=PANEL, fg=SEC, font=(ICONFONT, 11), cursor="hand2")
-        gear.pack(side="right")
-        gear.bind("<Button-1>", self.open_menu)
-        refr = tk.Label(foot, text="\ue72c", bg=PANEL, fg=SEC, font=(ICONFONT, 11), cursor="hand2")
-        refr.pack(side="right", padx=16)
-        refr.bind("<Button-1>", lambda e: threading.Thread(target=do_refresh, daemon=True).start())
+            item = c.create_text(x0, y + 16, text=error_text(p["error"]), anchor="nw", fill=WARN, font=f9,
+                                 width=inner)
+            y = c.bbox(item)[3]
+        y += 20
+
+        # --- footer (pinned to the bottom when a fixed window height is given)
+        icon = self._font("ic")
+        foot_h = 1 + 12 + max(f9.metrics("linespace"), icon.metrics("linespace")) + 12
+        if total:
+            y = max(y, total - foot_h)
+        c.create_rectangle(0, y, W, y + 1, fill=BORDER, outline="")
+        y += 1 + 12
+        c.create_text(x0, y, text=t("updated", up.strftime("%H:%M") if up else "--:--"), anchor="nw", fill=MUTED,
+                      font=f9)
+        c.create_text(W - x0, y - 2, text="\ue713", anchor="ne", fill=SEC, font=icon, tags=("gear",))
+        c.create_text(W - x0 - icon.measure("\ue713") - 16, y - 2, text="\ue72c", anchor="ne", fill=SEC, font=icon,
+                      tags=("refresh",))
+        c.tag_bind("gear", "<Button-1>", self.open_menu)
+        c.tag_bind("refresh", "<Button-1>", lambda e: threading.Thread(target=do_refresh, daemon=True).start())
+        hand("gear")
+        hand("refresh")
+        return y + max(f9.metrics("linespace"), icon.metrics("linespace")) + 12
+
+    def _measure(self, up, provs):
+        scratch = tk.Canvas(self.win, width=self.W, height=10)
+        try:
+            return max((self._draw(scratch, k, up, provs) for k, _n, _c in PROVIDERS if state["enabled"][k]),
+                       default=200)
+        finally:
+            scratch.destroy()
+
+    def mount(self):
+        self._img_keep = []
+        up, provs = self._snapshot()
+        h = self._measure(up, provs)
+        self.canvas = tk.Canvas(self.win, width=self.W, height=h, bg=PANEL, highlightthickness=0, bd=0)
+        self.canvas.pack(fill="both", expand=True)
+        self._apply_size(h)
+        self._paint()
+
+    def _paint(self):
+        up, provs = self._snapshot()
+        self._img_keep = []
+        c = self.canvas
+        c.delete("all")
+        c.configure(cursor="")
+        self._draw(c, self.view, up, provs, total=getattr(self, "h", None))
+
+    def redraw(self):
+        """Data, language or account changed: recompute the (stable) height and repaint the canvas."""
+        if self.win is None or getattr(self, "canvas", None) is None:
+            return
+        self._guard_until = time.time() + 0.5
+        try:
+            up, provs = self._snapshot()
+            self._img_keep = []
+            h = self._measure(up, provs)
+            if h != getattr(self, "h", None):
+                self.canvas.configure(height=h)
+                self._apply_size(h)
+            self._paint()
+        except tk.TclError:
+            return
+
+    def set_view(self, key):
+        if self.win is not None and self.view != key:
+            self.view = key
+            self._guard_until = time.time() + 0.5
+            try:
+                self._paint()
+            except tk.TclError:
+                pass
 
     def toggle_pin(self, event=None):
         self.pinned = not self.pinned
@@ -1201,69 +1308,6 @@ class Popup:
         finally:
             menu.grab_release()
             self.menu_open = False
-
-    def block(self, parent, r, inner, primary, color=ACCENT):
-        if r["used"] is None:
-            f = tk.Frame(parent, bg=PANEL)
-            f.pack(fill="x", pady=(24 if primary else 12, 0))
-            top = tk.Frame(f, bg=PANEL)
-            top.pack(fill="x")
-            tk.Label(top, text=t(r["label"][1]) if isinstance(r["label"], tuple) else row_label(r),
-                     bg=PANEL, fg=SEC, font=(FONT, 9)).pack(side="left")
-            tk.Label(top, text=r.get("value", ""), bg=PANEL, fg=FG,
-                     font=(DISPLAY, 18) if primary else (FONT, 10)).pack(side="right")
-            if r.get("detail"):
-                tk.Label(f, text=r["detail"], bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(anchor="w", pady=(2, 0))
-            return
-        p = r["pace"]
-        fill = BAD if r["used"] >= 90 else color
-        f = tk.Frame(parent, bg=PANEL)
-        f.pack(fill="x", pady=(24 if primary else 16, 0))
-        left_txt, right_txt = pace_text(p)
-        dcol = STAGE_TEXT[p["stage"]] if p else SEC
-        local = r["resets_at"].astimezone() if r["resets_at"] else None
-        zi = t("days_short")[local.weekday()] if local else ""
-        when = "%s %s" % (zi, local.strftime("%H:%M")) if local else ""
-        top = tk.Frame(f, bg=PANEL)
-        top.pack(fill="x")
-        tk.Label(top, text=row_label(r), bg=PANEL, fg=SEC, font=(FONT, 9)).pack(side="left")
-        if r.get("value"):
-            tk.Label(top, text=r["value"], bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="right", padx=(0, 8) if primary else 0)
-        if primary:
-            tk.Label(top, text=t("resets_in", fmt_td(r["left"])) if r["left"] is not None else "",
-                     bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="right")
-            fig = tk.Frame(f, bg=PANEL)
-            fig.pack(fill="x", pady=(4, 0))
-            tk.Label(fig, text="%.0f%%" % r["used"], bg=PANEL, fg=FG, font=(DISPLAY, 22)).pack(side="left")
-            if left_txt:
-                tk.Label(fig, text=left_txt, bg=PANEL, fg=dcol, font=(FONT, 10)).pack(side="right", pady=(10, 0))
-            bar_h, pad = 8, (8, 0)
-        else:
-            tk.Label(top, text="%.0f%%" % r["used"], bg=PANEL, fg=FG, font=(FONT, 10)).pack(side="right")
-            bar_h, pad = 4, (8, 0)
-        cv = tk.Canvas(f, width=inner, height=bar_h + 8, bg=PANEL, highlightthickness=0)
-        cv.pack(pady=pad)
-        cv.create_rectangle(0, 4, inner, 4 + bar_h, fill=TRACK, outline="")
-        if r["used"] > 0:
-            cv.create_rectangle(0, 4, max(2, inner * min(r["used"], 100) / 100), 4 + bar_h, fill=fill, outline="")
-        if p:
-            x = min(max(inner * p["expected"] / 100, 1), inner - 1)
-            cv.create_line(x, 0, x, bar_h + 8, fill=FG, width=2)
-        meta = tk.Frame(f, bg=PANEL)
-        meta.pack(fill="x", pady=(4, 0))
-        if primary:
-            if right_txt:
-                tk.Label(meta, text=right_txt, bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="left")
-            if p:
-                tk.Label(meta, text=t("expected", round(p["expected"])), bg=PANEL, fg=MUTED,
-                         font=(FONT, 9)).pack(side="right")
-        else:
-            if left_txt:
-                tk.Label(meta, text=left_txt, bg=PANEL, fg=dcol, font=(FONT, 9)).pack(side="left")
-            if r["left"] is not None:
-                tk.Label(meta, text=t("resets_at", when), bg=PANEL, fg=MUTED,
-                         font=(FONT, 9)).pack(side="right")
-
 
 # ---------------- autostart / tray ----------------
 def autostart_cmd():
