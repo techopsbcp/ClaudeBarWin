@@ -1302,8 +1302,7 @@ class Popup:
             sel = key == view
             show_name = sel or not compact
             label = TAB_NAMES.get(key, name) if show_name else ""
-            rows = provs[key]["rows"]
-            pct = ("  %.0f%%" % rows[0]["used"]) if rows and rows[0]["used"] is not None else ""
+            pct = ""  # one percentage per view: the big figure in the body; tabs carry logo/name only
             tabs.append([key, brand, sel, label, pct])
 
         def widths(drop):
@@ -2037,6 +2036,7 @@ def main():
     popup = Popup(root, ctx)
     popup_ref["popup"] = popup
     if shot:
+        popup.pinned = True  # dev aid: never auto-close while the screenshot is taken
         refresh()
         if "--view" in sys.argv:  # dev aid: render a specific provider tab
             popup.view = sys.argv[sys.argv.index("--view") + 1]
