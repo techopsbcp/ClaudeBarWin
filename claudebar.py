@@ -1043,19 +1043,21 @@ class Popup:
             self.view = key
             self.redraw()
 
-    def tab(self, parent, key, name, color, selected, prov):
+    def tab(self, parent, key, name, color, selected, prov, compact=False):
         from PIL import ImageTk
         box = tk.Frame(parent, bg=PANEL)
-        box.pack(side="left", padx=(0, 18))
+        box.pack(side="left", padx=(0, 12 if compact else 18))
         row = tk.Frame(box, bg=PANEL)
         row.pack()
         logo = ImageTk.PhotoImage(provider_logo(key, 18))
         self._tab_images[key] = logo
         logo_lbl = tk.Label(row, image=logo, bg=PANEL)
         logo_lbl.pack(side="left", padx=(0, 6))
-        name_lbl = tk.Label(row, text=name, bg=PANEL, fg=FG if selected else SEC,
-                            font=(FONT, 10, "bold" if selected else "normal"))
-        name_lbl.pack(side="left")
+        # with 3+ tabs only the selected one shows its name, so the row never overflows the flyout
+        name_lbl = tk.Label(row, text=name if (selected or not compact) else "", bg=PANEL,
+                            fg=FG if selected else SEC, font=(FONT, 10, "bold" if selected else "normal"))
+        if selected or not compact:
+            name_lbl.pack(side="left")
         used = prov["rows"][0]["used"] if prov["rows"] else None
         pct_lbl = tk.Label(row, text=("  %.0f%%" % used) if used is not None else "",
                            bg=PANEL, fg=SEC if selected else MUTED, font=(FONT, 9))
@@ -1082,10 +1084,11 @@ class Popup:
         tabs.pack(fill="x")
         self._tab_images = {}
         color = ACCENT
+        compact = sum(1 for k, _n, _c in PROVIDERS if state["enabled"][k]) > 2
         for key, name, brand in PROVIDERS:
             if not state["enabled"][key]:
                 continue
-            self.tab(tabs, key, name, brand, key == view, provs[key])
+            self.tab(tabs, key, name, brand, key == view, provs[key], compact)
             if key == view:
                 color = brand
         p = provs[view]
