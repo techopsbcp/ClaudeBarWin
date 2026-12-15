@@ -1,13 +1,13 @@
 [Setup]
 AppName=ClaudeBar
-AppVersion=0.1.0
+AppVersion=0.2.0
 AppPublisher=Blu Capital Partners
 DefaultDirName={autopf}\ClaudeBar
 DefaultGroupName=ClaudeBar
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=installer
-OutputBaseFilename=ClaudeBar-Setup-0.1.0
+OutputBaseFilename=ClaudeBar-Setup-0.2.0
 SetupIconFile=assets\Tray-Win32.ico
 UninstallDisplayIcon={app}\ClaudeBar.exe
 Compression=lzma2
