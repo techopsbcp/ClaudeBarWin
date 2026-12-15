@@ -960,6 +960,7 @@ class Popup:
 
     def show(self):
         _dismiss_overflow()
+        self._max_h = 0
         w = tk.Toplevel(self.root)
         self.win = w
         w.overrideredirect(True)
@@ -1027,35 +1028,47 @@ class Popup:
     def place(self):
         w = self.win
         w.update_idletasks()
-        h = w.winfo_reqheight()
+        # never shrink below the tallest view seen, so the top edge does not jump between tabs
+        h = self._max_h = max(getattr(self, "_max_h", 0), w.winfo_reqheight())
         rect = ctypes.wintypes.RECT()
         ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0)
         self.pos = (rect.right - self.W - 12, rect.bottom - h - 12)
         w.geometry("%dx%d+%d+%d" % (self.W, h, self.pos[0], self.pos[1]))
 
     def redraw(self):
+        """Double-buffered rebuild: the new content is built in a layer under the old one and swapped in
+        a single step, so tab switches (and the 60 s refresh) never show a blank or half-built frame."""
         w = self.win
         if w is None:
             return
-        # Rebuild while fully transparent and resize in the same step, so switching tabs never shows a
-        # half-built frame or a flash at the old size. The click guard keeps the flyout from closing
-        # when the clicked widget is destroyed and focus briefly moves.
-        self._guard_until = time.time() + 0.5
+        self._guard_until = time.time() + 0.5  # clicked widgets get destroyed; do not auto-close meanwhile
+        old = [c for c in w.winfo_children()]
+        layer = tk.Frame(w, bg=PANEL)
         try:
-            prev = float(w.attributes("-alpha"))
-        except tk.TclError:
-            prev = 1.0
-        w.attributes("-alpha", 0.0)
-        try:
-            for c in w.winfo_children():
+            layer.place(x=0, y=0, relwidth=1, relheight=1)
+            layer.lower()
+            self.build(layer)
+            layer.update_idletasks()
+            need = layer.winfo_reqheight()
+            h = self._max_h = max(getattr(self, "_max_h", 0), need)
+            if h != w.winfo_height():
+                rect = ctypes.wintypes.RECT()
+                ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0)
+                self.pos = (rect.right - self.W - 12, rect.bottom - h - 12)
+                w.geometry("%dx%d+%d+%d" % (self.W, h, self.pos[0], self.pos[1]))
+            layer.tkraise()
+            for c in old:
                 c.destroy()
-            self.build()
-            self.place()
-            w.update_idletasks()
-        finally:
-            w.attributes("-alpha", max(prev, 0.0) if prev > 0 else 1.0)
+            layer.place_forget()  # hand the layer back to normal packing so it fills the window
+            layer.pack(fill="both", expand=True)
+            w.update()
+        except tk.TclError:
+            return
         if self.win is w and not self.pinned:
-            _grab_foreground(w)
+            try:
+                _grab_foreground(w)
+            except tk.TclError:
+                pass
 
     def set_view(self, key):
         if self.view != key:
@@ -1088,7 +1101,7 @@ class Popup:
             x.bind("<Button-1>", lambda e, k=key: self.set_view(k))
             x.configure(cursor="hand2")
 
-    def build(self):
+    def build(self, parent=None):
         with lock:
             up = state["updated"]
             view = self.view if state["enabled"].get(self.view) else next(
@@ -1097,7 +1110,7 @@ class Popup:
             provs = {k: {"rows": list(p["rows"]), "error": p["error"], "plan": p["plan"],
                          "account": p["account"], "path": p["path"] or state["selected"][k]}
                      for k, p in state["providers"].items()}
-        w = self.win
+        w = parent or self.win
         inner = self.W - 40
         body = tk.Frame(w, bg=PANEL)
         body.pack(fill="both", expand=True, padx=20, pady=(16, 0))
