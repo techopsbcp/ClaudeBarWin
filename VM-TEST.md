@@ -7,8 +7,8 @@ Use a Windows 10/11 VM. The setup screen and provider catalogue can be inspected
 After the private GitHub repository is created and you have access:
 
 ```powershell
-git clone https://github.com/techopsbcp/QuotaBarWin.git
-cd QuotaBarWin
+git clone https://github.com/techopsbcp/QuotaBar.git
+cd QuotaBar
 ```
 
 ## 2. Install the Python dependencies
