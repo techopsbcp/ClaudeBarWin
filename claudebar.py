@@ -23,6 +23,7 @@ import threading
 import time
 import tkinter as tk
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import winreg
@@ -62,11 +63,29 @@ OK, WARN, ORANGE, BAD = "#4cc38a", "#d9a441", "#e08a3c", "#e5484d"
 GPT = "#10a37f"
 PROVIDERS = [("claude", "Claude", ACCENT), ("codex", "ChatGPT", GPT),
              ("openrouter", "OpenRouter", "#c8ff00"), ("deepseek", "DeepSeek", "#4d6bfe"),
-             ("nvidia", "NVIDIA Build", "#76b900")]
+             ("nvidia", "NVIDIA Build", "#76b900"),
+             ("github-copilot", "GitHub Copilot", "#ffffff"), ("cursor", "Cursor", "#ffffff"),
+             ("gemini", "Gemini", "#8ab4f8"), ("grok", "Grok", "#ffffff"),
+             ("mistral", "Mistral", "#fa520f"), ("cohere", "Cohere", "#39594d"),
+             ("ollama", "Ollama", "#ffffff")]
 # API-key providers: no CLI login; the key is stored per Windows user (DPAPI) or read from an env var.
 TAB_NAMES = {"nvidia": "NVIDIA"}  # shorter names on the flyout tabs
 API_PROVIDERS = {"openrouter": "OPENROUTER_API_KEY", "deepseek": "DEEPSEEK_API_KEY",
-                 "nvidia": "NVIDIA_API_KEY"}
+                 "nvidia": "NVIDIA_API_KEY", "gemini": "GEMINI_API_KEY", "grok": "XAI_API_KEY",
+                 "mistral": "MISTRAL_API_KEY", "cohere": "COHERE_API_KEY",
+                 "github-copilot": "GH_TOKEN"}
+# Providers that need no key typed in: they use a local sign-in or a local server.
+LOCAL_PROVIDERS = ("cursor", "ollama")
+OPT_IN = set(API_PROVIDERS) | set(LOCAL_PROVIDERS)  # off until the user enables them
+KEY_CHECK_URLS = {  # providers with no public usage API: connecting verifies the key and lists models
+    "gemini": "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
+    "grok": "https://api.x.ai/v1/models",
+    "mistral": "https://api.mistral.ai/v1/models",
+    "cohere": "https://api.cohere.com/v1/models",
+}
+COPILOT_URL = "https://api.github.com/copilot_internal/user"
+CURSOR_USAGE_URL = "https://cursor.com/api/usage"
+CURSOR_SUMMARY_URL = "https://cursor.com/api/usage-summary"
 OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
 OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
 DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
@@ -74,20 +93,20 @@ NVIDIA_MODELS_URL = "https://integrate.api.nvidia.com/v1/models"
 PROVIDER_CATALOG = [
     ("codex", "ChatGPT", "chatgpt", GPT, True),
     ("claude", "Claude", "claude", ACCENT, True),
-    ("gemini", "Gemini", "gemini", "#8ab4f8", False),
-    ("github-copilot", "GitHub Copilot", "github-copilot", "#ffffff", False),
-    ("cursor", "Cursor", "cursor", "#ffffff", False),
+    ("gemini", "Gemini", "gemini", "#8ab4f8", True),
+    ("github-copilot", "GitHub Copilot", "github-copilot", "#ffffff", True),
+    ("cursor", "Cursor", "cursor", "#ffffff", True),
     ("windsurf", "Windsurf", "windsurf", "#53d6a5", False),
     ("perplexity", "Perplexity", "perplexity", "#20b8a9", False),
-    ("grok", "Grok", "grok", "#ffffff", False),
+    ("grok", "Grok", "grok", "#ffffff", True),
     ("deepseek", "DeepSeek", "deepseek", "#4d6bfe", True),
-    ("mistral", "Mistral", "mistral", "#fa520f", False),
+    ("mistral", "Mistral", "mistral", "#fa520f", True),
     ("openrouter", "OpenRouter", "openrouter", "#c8ff00", True),
     ("nvidia", "NVIDIA Build", "nvidia", "#76b900", True),
     ("microsoft-copilot", "Microsoft Copilot", "microsoft-copilot", "#35a8f4", False),
     ("amazon-q", "Amazon Q", "amazon-q", "#ff9900", False),
-    ("cohere", "Cohere", "cohere", "#39594d", False),
-    ("ollama", "Ollama", "ollama", "#ffffff", False),
+    ("cohere", "Cohere", "cohere", "#39594d", True),
+    ("ollama", "Ollama", "ollama", "#ffffff", True),
 ]
 PROVIDER_LOGOS = {key: logo for key, _name, logo, _color, _supported in PROVIDER_CATALOG}
 FONT = "Segoe UI Variable Text"
@@ -113,7 +132,7 @@ def default_lang():
 state = {
     "providers": {key: {"rows": [], "error": None, "plan": "", "account": "", "path": ""}
                   for key, _n, _c in PROVIDERS},
-    "enabled": {key: key not in API_PROVIDERS for key, _n, _c in PROVIDERS},
+    "enabled": {key: key not in OPT_IN for key, _n, _c in PROVIDERS},
     "keys": {},
     "accounts": {key: [] for key, _n, _c in PROVIDERS},
     "selected": {key: "" for key, _n, _c in PROVIDERS},
@@ -160,6 +179,16 @@ STRINGS = {
         "row.rate": "Limită", "row.rate_value": "pe cont, fără credit",
         "row.insufficient": "Sold insuficient", "plan.free_tier": "Nivel gratuit",
         "plan.left": "%s rămași",
+        "err_local_missing": "Nu am găsit autentificarea %s. Autentifică-te în aplicația %s.",
+        "err_ollama": "Ollama nu răspunde la %s. Pornește Ollama.",
+        "err_copilot_token": "Token GitHub lipsă sau respins. Rulează `gh auth login` sau setează tokenul.",
+        "label_local": "Autentificare locală", "label_ollama": "Server local",
+        "setup.connect": "Conectează", "setup.connecting": "Se verifică conexiunea...",
+        "row.premium": "Cereri premium", "row.chat": "Chat", "row.completions": "Completări",
+        "row.unlimited": "Nelimitat", "row.installed": "Modele instalate", "row.running": "Rulează acum",
+        "row.connection": "Conexiune", "row.connected": "Conectat",
+        "row.requests": "Cereri incluse", "plan.usage_based": "Plată la consum",
+        "setup.coming_soon_note": "Fără API public de consum: Windsurf, Perplexity, Microsoft Copilot, Amazon Q.",
         "menu.providers": "Provideri și autentificare...",
         "setup.title": "Configurare ClaudeBar", "setup.heading": "Bine ai venit la ClaudeBar",
         "setup.description": "Activează un provider disponibil și autentifică-te. Urmează și alte integrări.",
@@ -209,9 +238,19 @@ STRINGS = {
         "row.rate": "Limit", "row.rate_value": "per account, no credits",
         "row.insufficient": "Insufficient balance", "plan.free_tier": "Free tier",
         "plan.left": "%s left",
+        "err_local_missing": "Could not find the %s sign-in. Sign in to the %s app first.",
+        "err_ollama": "Ollama is not responding at %s. Start Ollama.",
+        "err_copilot_token": "GitHub token missing or rejected. Run `gh auth login` or set the token.",
+        "label_local": "Local sign-in", "label_ollama": "Local server",
+        "setup.connect": "Connect", "setup.connecting": "Checking the connection...",
+        "row.premium": "Premium requests", "row.chat": "Chat", "row.completions": "Completions",
+        "row.unlimited": "Unlimited", "row.installed": "Models installed", "row.running": "Running now",
+        "row.connection": "Connection", "row.connected": "Connected",
+        "row.requests": "Included requests", "plan.usage_based": "Usage-based",
+        "setup.coming_soon_note": "No public usage API yet: Windsurf, Perplexity, Microsoft Copilot, Amazon Q.",
         "menu.providers": "Providers & sign-in...",
         "setup.title": "ClaudeBar setup", "setup.heading": "Welcome to ClaudeBar",
-        "setup.description": "Enable a supported provider and sign in. More provider integrations are on the way.",
+        "setup.description": "Enable a provider and connect it: sign in, add an API key, or connect a local app.",
         "setup.providers": "Providers", "setup.language": "Language",
         "setup.signin_claude": "Sign in to Claude...", "setup.signin_codex": "Sign in to ChatGPT...",
         "setup.refresh": "Check sign-in", "setup.done": "Done",
@@ -235,6 +274,8 @@ def t(key, *args):
 def default_path(key):
     if key in API_PROVIDERS:
         return "apikey:" + key
+    if key in LOCAL_PROVIDERS:
+        return "local:" + key
     return CRED if key == "claude" else CODEX_AUTH
 
 
@@ -419,9 +460,33 @@ def get_api_key(key):
         except Exception:
             pass
     val = (os.environ.get(API_PROVIDERS[key]) or "").strip()
+    if not val and key == "github-copilot":
+        val = detect_copilot_token()
     if not val:
         raise KeyError(key)
     return val
+
+
+def detect_copilot_token():
+    """Token the Copilot plugins already stored (apps.json / hosts.json), else `gh auth token`."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    for name in ("apps.json", "hosts.json"):
+        try:
+            with open(os.path.join(base, "github-copilot", name), encoding="utf-8") as f:
+                for v in (json.load(f) or {}).values():
+                    if isinstance(v, dict) and v.get("oauth_token"):
+                        return v["oauth_token"]
+        except Exception:
+            pass
+    gh = shutil.which("gh")
+    if gh:
+        try:
+            out = subprocess.run([gh, "auth", "token"], capture_output=True, text=True, timeout=8,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            return out.stdout.strip() if out.returncode == 0 else ""
+        except Exception:
+            pass
+    return ""
 
 
 def set_api_key(key, value):
@@ -503,6 +568,153 @@ def parse_nvidia(data):
         rows.append(text_row("row.models", str(len(models))))
     rows.append(text_row("row.rate", "~40 / min", t("row.rate_value")))
     return rows
+
+
+def month_end_left(now, start_iso=None):
+    """Seconds until the next monthly reset: a given cycle start + 1 month, else the 1st of next month."""
+    base = parse_ts(start_iso) if start_iso else now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    y, m = (base.year + (base.month // 12), base.month % 12 + 1)
+    reset = base.replace(year=y, month=m)
+    return reset, (reset - now).total_seconds()
+
+
+def parse_copilot(data):
+    now = datetime.now(timezone.utc)
+    snaps = (data or {}).get("quota_snapshots") or {}
+    reset_iso = (data or {}).get("quota_reset_date_utc") or (data or {}).get("quota_reset_date")
+    resets_at = left = None
+    if reset_iso:
+        try:
+            resets_at = parse_ts(reset_iso if "T" in reset_iso else reset_iso + "T00:00:00+00:00")
+            left = (resets_at - now).total_seconds()
+        except Exception:
+            resets_at = left = None
+    rows, unlimited = [], []
+    for slot, lab in (("premium_interactions", "row.premium"), ("chat", "row.chat"),
+                      ("completions", "row.completions")):
+        sn = snaps.get(slot)
+        if not isinstance(sn, dict):
+            continue
+        if sn.get("unlimited"):
+            unlimited.append(lab)
+            continue
+        rem = sn.get("percent_remaining")
+        if rem is None or (sn.get("has_quota") is False and not sn.get("entitlement")):
+            continue
+        rem = float(rem) * (100.0 if 0.0 < float(rem) < 1.0 else 1.0)
+        used = max(0.0, min(100.0, 100.0 - rem))
+        ent = sn.get("entitlement")
+        value = "%d / %d" % (round(ent - (sn.get("remaining") or 0)), ent) if ent else ""
+        pace = compute_pace(used, left, 43200.0) if left is not None and left > 0 else None
+        rows.append({"label": ("key", lab), "used": used, "left": left, "pace": pace,
+                     "resets_at": resets_at, "value": value})
+    for lab in unlimited:
+        rows.append(text_row(lab, t("row.unlimited")))
+    if not rows:
+        rows.append(text_row("row.connection", t("row.connected")))
+    plan = ((data or {}).get("copilot_plan") or "").replace("_", " ").title()
+    return rows, plan, (data or {}).get("login") or ""
+
+
+def poll_github_copilot(path):
+    token = get_api_key("github-copilot")
+    headers = {"Authorization": "token " + token, "Accept": "application/json",
+               "Editor-Version": "vscode/1.99.0", "Editor-Plugin-Version": "copilot-chat/0.26.0",
+               "User-Agent": "GitHubCopilotChat/0.26.0"}
+    return parse_copilot(http_json(COPILOT_URL, headers))
+
+
+def cursor_session():
+    """(cookie value, user id) built from Cursor's own local sign-in (read-only); nothing is stored."""
+    import base64, sqlite3
+    base = os.environ.get("APPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Roaming")
+    db = os.path.join(base, "Cursor", "User", "globalStorage", "state.vscdb")
+    if not os.path.isfile(db):
+        raise FileNotFoundError(db)
+    con = sqlite3.connect("file:%s?mode=ro" % db.replace("\\", "/"), uri=True, timeout=3)
+    try:
+        row = con.execute("SELECT value FROM ItemTable WHERE key='cursorAuth/accessToken'").fetchone()
+    finally:
+        con.close()
+    if not row or not row[0]:
+        raise FileNotFoundError(db)
+    jwt = row[0]
+    payload = jwt.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    uid = str(claims.get("sub", "")).split("|")[-1]
+    return "%s%%3A%%3A%s" % (uid, jwt), uid
+
+
+def parse_cursor(usage, summary):
+    now = datetime.now(timezone.utc)
+    rows, plan = [], ""
+    plan = ((summary or {}).get("membershipType") or "").replace("_", " ").title()
+    g = (usage or {}).get("gpt-4") or {}
+    limit = g.get("maxRequestUsage")
+    if limit:
+        reset, left = month_end_left(now, (usage or {}).get("startOfMonth"))
+        used = min(float(g.get("numRequests") or 0) / float(limit) * 100.0, 100.0)
+        rows.append({"label": ("key", "row.requests"), "used": used, "left": left,
+                     "pace": compute_pace(used, left, 43200.0) if left > 0 else None, "resets_at": reset,
+                     "value": "%d / %d" % (g.get("numRequests") or 0, limit)})
+    else:
+        rows.append(text_row("row.connection", t("row.connected"), t("plan.usage_based")))
+    return rows, plan or t("plan.usage_based"), ""
+
+
+def poll_cursor(path):
+    cookie, uid = cursor_session()
+    headers = {"Cookie": "WorkosCursorSessionToken=" + cookie, "Accept": "application/json",
+               "User-Agent": "ClaudeBarWin"}
+    usage = http_json(CURSOR_USAGE_URL + "?user=" + urllib.parse.quote(uid), headers)
+    try:
+        summary = http_json(CURSOR_SUMMARY_URL, headers)
+    except Exception:
+        summary = None
+    return parse_cursor(usage, summary)
+
+
+def ollama_host():
+    host = (os.environ.get("OLLAMA_HOST") or "127.0.0.1:11434").strip()
+    if "://" not in host:
+        host = "http://" + host
+    return host.rstrip("/")
+
+
+def parse_ollama(tags, running):
+    rows = [text_row("row.installed", str(len((tags or {}).get("models") or [])))]
+    if running is not None:
+        rows.append(text_row("row.running", str(len((running or {}).get("models") or []))))
+    return rows
+
+
+def poll_ollama(path):
+    host = ollama_host()
+    tags = http_json(host + "/api/tags", {"Accept": "application/json"})
+    try:
+        running = http_json(host + "/api/ps", {"Accept": "application/json"})
+    except Exception:
+        running = None
+    return parse_ollama(tags, running), t("label_ollama"), ""
+
+
+def parse_models(data):
+    items = (data or {}).get("data")
+    if items is None:
+        items = (data or {}).get("models")
+    rows = [text_row("row.key", t("row.valid"))]
+    if isinstance(items, list):
+        rows.append(text_row("row.models", str(len(items))))
+    return rows
+
+
+def make_key_check(key):
+    def poll(path):
+        hdr = api_headers(key)
+        if key == "gemini":  # Google takes the key in a header, not a bearer token
+            hdr = {"x-goog-api-key": get_api_key(key), "Accept": "application/json", "User-Agent": "ClaudeBarWin"}
+        return parse_models(http_json(KEY_CHECK_URLS[key], hdr)), t("setup.connect"), ""
+    return poll
 
 
 def poll_openrouter(path):
@@ -738,6 +950,16 @@ def poll_codex(path):
 
 
 def provider_error(key, e):
+    if key == "github-copilot":
+        if isinstance(e, KeyError) or (isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404)):
+            return ("err_copilot_token",)
+    if key == "cursor":
+        if isinstance(e, (FileNotFoundError, KeyError, IndexError, ValueError)):
+            return ("err_local_missing", "Cursor", "Cursor")
+        if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
+            return ("err_local_missing", "Cursor", "Cursor")
+    if key == "ollama":
+        return ("err_ollama", ollama_host())
     if key in API_PROVIDERS:
         if isinstance(e, urllib.error.HTTPError):
             return ("err_key_invalid", e.code) if e.code in (401, 403) else ("err_api", e.code)
@@ -776,7 +998,11 @@ def refresh():
 
     threads = {key: threading.Thread(target=work, args=(key, fn, paths[key]), daemon=True)
                for key, fn in (("claude", poll_claude), ("codex", poll_codex), ("openrouter", poll_openrouter),
-                               ("deepseek", poll_deepseek), ("nvidia", poll_nvidia)) if key in paths}
+                               ("deepseek", poll_deepseek), ("nvidia", poll_nvidia),
+                               ("github-copilot", poll_github_copilot), ("cursor", poll_cursor),
+                               ("ollama", poll_ollama), ("gemini", make_key_check("gemini")),
+                               ("grok", make_key_check("grok")), ("mistral", make_key_check("mistral")),
+                               ("cohere", make_key_check("cohere"))) if key in paths}
     for th in threads.values():
         th.start()
     for th in threads.values():
@@ -864,7 +1090,8 @@ def tooltip():
     text = " · ".join(parts) if parts else "ClaudeBar"
     if left is not None:
         text += " · reset %s" % fmt_td(left)
-    return "ClaudeBar — " + text
+    full = "ClaudeBar — " + text
+    return full if len(full) <= 120 else full[:119] + "…"
 
 
 # ---------------- Windows 11 flyout ----------------
@@ -1091,6 +1318,9 @@ class Popup:
         ws = widths(drop)
         x = x0
         for (key, brand, sel, label, pct), bw in zip(tabs, ws):
+            if x > x0 and x + bw > x0 + inner:  # wrap: many providers enabled
+                x = x0
+                y += rh + 14
             tag = "tab_" + key
             c.create_rectangle(x, y, x + bw, y + rh + 7, fill=PANEL, outline="", tags=(tag,))
             logo = ImageTk.PhotoImage(provider_logo(key, 18))
@@ -1282,6 +1512,8 @@ class Popup:
             self.menu_open = False
 
     def open_account_menu(self, event, key):
+        if key in LOCAL_PROVIDERS:
+            return
         self.menu_open = True
         menu = tk.Menu(self.win, tearoff=0)
         if key in API_PROVIDERS:
@@ -1393,7 +1625,12 @@ def shorten(s, n=38):
 
 
 def account_label(key, path):
+    if key in LOCAL_PROVIDERS:
+        return t("label_ollama") if key == "ollama" else t("label_local")
     if key in API_PROVIDERS:
+        p = state["providers"][key]
+        if key == "github-copilot" and p["account"]:
+            return p["account"]
         try:
             return t("key_label", get_api_key(key)[-4:])
         except Exception:
@@ -1448,6 +1685,17 @@ def remove_account(key):
     ui_queue.put("redraw")
 
 
+def connect_local(key, var=None):
+    """Providers that sign in locally (Cursor app, Ollama server): enable and check right away."""
+    state["enabled"][key] = True
+    if var is not None:
+        var.set(True)
+    save_settings()
+    ui_queue.put(("status", t("setup.connecting")))
+    threading.Thread(target=do_refresh, daemon=True).start()
+    ui_queue.put("redraw")
+
+
 def prompt_api_key(key, parent=None):
     from tkinter import simpledialog
     name = next(n for k, n, _c in PROVIDERS if k == key)
@@ -1485,17 +1733,18 @@ def show_provider_settings(root, initial=False):
     tk.Label(body, text=t("setup.heading"), bg=PANEL, fg=FG,
              font=(DISPLAY, 17)).pack(anchor="w")
     tk.Label(body, text=t("setup.description"), bg=PANEL, fg=SEC,
-             font=(FONT, 9), wraplength=420, justify="left").pack(anchor="w", pady=(5, 16))
+             font=(FONT, 9), wraplength=520, justify="left").pack(anchor="w", pady=(5, 16))
 
     tk.Label(body, text=t("setup.providers"), bg=PANEL, fg=FG,
              font=(FONT, 10, "bold")).pack(anchor="w")
     vars_by_key = {}
     win._provider_images = []
-    for key, name, _logo, _color, supported in PROVIDER_CATALOG:
-        if not supported:
-            continue
-        row = tk.Frame(body, bg=PANEL)
-        row.pack(fill="x", pady=(8, 0))
+    grid = tk.Frame(body, bg=PANEL)
+    grid.pack(fill="x")
+    live = [item for item in PROVIDER_CATALOG if item[4]]
+    for i, (key, name, _logo, _color, _supported) in enumerate(live):
+        row = tk.Frame(grid, bg=PANEL)
+        row.grid(row=i // 2, column=i % 2, sticky="ew", padx=(0, 14), pady=(8, 0))
         var = tk.BooleanVar(value=state["enabled"][key])
         vars_by_key[key] = var
         logo = ImageTk.PhotoImage(provider_logo(key, 20))
@@ -1505,17 +1754,23 @@ def show_provider_settings(root, initial=False):
                        activebackground=PANEL, activeforeground=FG, selectcolor=CARD,
                        font=(FONT, 10)).pack(side="left")
         if key in API_PROVIDERS:
-            button_text, action = t("setup.set_key"), (lambda k=key, w=win: prompt_api_key(k, w))
+            button_text, action = t("setup.set_key"), (lambda k=key, w=win, v=var: (v.set(True), prompt_api_key(k, w)))
+        elif key in LOCAL_PROVIDERS:
+            button_text, action = t("setup.connect"), (lambda k=key, v=var: connect_local(k, v))
         else:
             button_text = t("setup.signin_claude") if key == "claude" else t("setup.signin_codex")
             action = (lambda k=key: launch_provider_login(k))
         tk.Button(row, text=button_text, command=action,
                   bg=CARD, fg=FG, activebackground=BORDER, activeforeground=FG,
-                  relief="flat", padx=10, pady=4).pack(side="right")
+                  relief="flat", padx=8, pady=3, font=(FONT, 9)).pack(side="right", padx=(8, 0))
+    grid.grid_columnconfigure(0, weight=1)
+    grid.grid_columnconfigure(1, weight=1)
 
     planned = [item for item in PROVIDER_CATALOG if not item[4]]
     tk.Label(body, text=t("setup.coming_soon", len(planned)), bg=PANEL, fg=MUTED,
              font=(FONT, 9, "bold")).pack(anchor="w", pady=(16, 5))
+    tk.Label(body, text=t("setup.coming_soon_note"), bg=PANEL, fg=MUTED, font=(FONT, 8),
+             wraplength=520, justify="left").pack(anchor="w", pady=(0, 5))
     catalog_grid = tk.Frame(body, bg=PANEL)
     catalog_grid.pack(fill="x")
     for i, (key, name, _logo, _color, _supported) in enumerate(planned):
@@ -1541,9 +1796,9 @@ def show_provider_settings(root, initial=False):
                        font=(FONT, 9)).pack(side="left", padx=(0, 14))
 
     tk.Label(body, text=t("setup.initial_note"), bg=PANEL, fg=MUTED,
-             font=(FONT, 8), wraplength=420, justify="left").pack(anchor="w", pady=(13, 0))
+             font=(FONT, 8), wraplength=520, justify="left").pack(anchor="w", pady=(13, 0))
     status = tk.Label(body, text="", bg=PANEL, fg=WARN, font=(FONT, 9),
-                      wraplength=420, justify="left")
+                      wraplength=520, justify="left")
     status.pack(anchor="w", pady=(8, 0))
     setup_ref["status"] = status
 

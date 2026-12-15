@@ -48,9 +48,9 @@ class UsageLogicTests(unittest.TestCase):
         self.assertEqual(app.account_path_for_home("codex", home),
                          os.path.join(home, "auth.json"))
 
-    def test_provider_catalog_has_16_branded_entries_and_five_live_adapters(self):
+    def test_provider_catalog_has_16_branded_entries_and_twelve_live_adapters(self):
         self.assertEqual(len(app.PROVIDER_CATALOG), 16)
-        self.assertEqual(sum(1 for item in app.PROVIDER_CATALOG if item[4]), 5)
+        self.assertEqual(sum(1 for item in app.PROVIDER_CATALOG if item[4]), 12)
         self.assertEqual(len({item[0] for item in app.PROVIDER_CATALOG}), 16)
         logo_dir = os.path.join(os.path.dirname(app.__file__), "assets", "providers")
         for _key, _name, logo, _color, _supported in app.PROVIDER_CATALOG:
@@ -110,6 +110,52 @@ class ApiProviderTests(unittest.TestCase):
 def urllib_error(code):
     import urllib.error
     return urllib.error.HTTPError("http://x", code, "x", {}, None)
+
+
+class MoreProviderTests(unittest.TestCase):
+    def test_copilot_premium_percent_and_unlimited_rows(self):
+        data = {"copilot_plan": "individual_pro", "login": "octo", "quota_reset_date": "2099-01-01",
+                "quota_snapshots": {
+                    "premium_interactions": {"entitlement": 300, "remaining": 93, "percent_remaining": 31.0, "unlimited": False},
+                    "chat": {"unlimited": True}, "completions": {"unlimited": True}}}
+        rows, plan, login = app.parse_copilot(data)
+        self.assertAlmostEqual(rows[0]["used"], 69.0)
+        self.assertEqual(rows[0]["value"], "207 / 300")
+        self.assertEqual(plan, "Individual Pro")
+        self.assertEqual(login, "octo")
+        self.assertEqual([r["value"] for r in rows[1:]], ["Unlimited", "Unlimited"])
+
+    def test_copilot_skips_quota_the_account_does_not_have(self):
+        data = {"quota_snapshots": {"premium_interactions": {"has_quota": False, "entitlement": 0, "percent_remaining": 0}}}
+        rows, _plan, _login = app.parse_copilot(data)
+        self.assertIsNone(rows[0]["used"])  # connection row, not a fake 100% bar
+
+    def test_cursor_request_based_plan(self):
+        usage = {"gpt-4": {"numRequests": 150, "maxRequestUsage": 500}, "startOfMonth": "2026-12-01T00:00:00.000Z"}
+        rows, plan, _ = app.parse_cursor(usage, {"membershipType": "pro"})
+        self.assertAlmostEqual(rows[0]["used"], 30.0)
+        self.assertEqual(plan, "Pro")
+
+    def test_cursor_usage_based_plan_has_no_percentage(self):
+        rows, plan, _ = app.parse_cursor({"gpt-4": {"numRequests": 0, "maxRequestUsage": None}}, None)
+        self.assertIsNone(rows[0]["used"])
+
+    def test_ollama_counts(self):
+        rows = app.parse_ollama({"models": [{}, {}, {}]}, {"models": [{}]})
+        self.assertEqual([r["value"] for r in rows], ["3", "1"])
+
+    def test_key_check_parses_both_list_shapes(self):
+        self.assertEqual(app.parse_models({"data": [{}, {}]})[1]["value"], "2")
+        self.assertEqual(app.parse_models({"models": [{}]})[1]["value"], "1")
+
+    def test_every_live_provider_has_a_poller_and_a_logo(self):
+        live = {item[0] for item in app.PROVIDER_CATALOG if item[4]}
+        self.assertEqual(live, {k for k, _n, _c in app.PROVIDERS})
+        self.assertTrue(set(app.API_PROVIDERS) | set(app.LOCAL_PROVIDERS) <= live)
+
+    def test_local_providers_are_off_by_default(self):
+        for key in app.LOCAL_PROVIDERS:
+            self.assertIn(key, app.OPT_IN)
 
 
 if __name__ == "__main__":

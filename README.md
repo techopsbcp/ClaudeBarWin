@@ -13,10 +13,15 @@ A lightweight Windows system-tray quota viewer for Claude and ChatGPT. Click the
 - Claude session and weekly usage, including Sonnet and Opus weekly windows when available.
 - ChatGPT session and weekly usage, with labels derived from the API's window duration.
 - Subscription labels such as Claude Max 5x and ChatGPT Plus.
-- A 16-provider catalogue with brand marks. Claude, ChatGPT, OpenRouter, DeepSeek and NVIDIA Build have working adapters; the other 11 providers are marked **Coming soon** because they have no public quota API yet.
+- A 16-provider catalogue with brand marks. Twelve can be connected; the other four (Windsurf, Perplexity, Microsoft Copilot, Amazon Q) are marked **Coming soon** because they have no public usage API.
+- **GitHub Copilot**: Chat, Completions and premium-request quota with the monthly reset. Uses the token already stored by Copilot's editor plugins or `gh auth login`; you can also paste a token. Verified against a real account.
+- **Cursor**: included-request usage on request-based plans, read with Cursor's own local sign-in (read-only; nothing is stored). Usage-based plans show the plan only.
 - **OpenRouter**: key spend against its limit (or total credits spent vs purchased), plus daily/weekly/monthly spend. DeepSeek models routed through OpenRouter are counted in that spend.
 - **DeepSeek**: account balance (topped-up and granted) from the official balance endpoint.
-- **NVIDIA Build**: key validity and available models. NVIDIA replaced credits with rate limits (about 40 requests/min) and exposes no usage endpoint, so no percentage is shown.
+- **NVIDIA Build**: key validity and available models. NVIDIA replaced credits with rate limits and exposes no usage endpoint, so no percentage is shown.
+- **Gemini, Grok, Mistral, Cohere**: these have no public usage endpoint, so connecting verifies the API key and shows how many models it can reach.
+- **Ollama**: installed and currently running models on the local server (`OLLAMA_HOST`, default `127.0.0.1:11434`).
+- Not every adapter has been tested against a live account yet: Copilot, OpenRouter and NVIDIA have; Cursor, Gemini, Grok, Mistral, Cohere, DeepSeek and Ollama are covered by parsing tests only.
 - Multiple accounts per provider. Select an account from the flyout, or choose **Sign in to another account...** to launch the provider's normal CLI login in an isolated credential directory. No file picker is used to add an account. Removing an entry only removes it from ClaudeBar; it does not delete the credential directory.
 - English and Romanian UI. The first launch follows the Windows display language; change it from the tray context menu.
 - First-run provider setup lets users enable Claude and/or ChatGPT and launch the supported CLI sign-in flow in a terminal.
@@ -44,11 +49,11 @@ python .\claudebar.py
 
 Use the tray context menu to enable **Start with Windows**. For a quick connectivity check, run `python .\claudebar.py --once` in a terminal.
 
-On first launch, choose Claude and/or ChatGPT and use **Sign in** to open the Claude Code or Codex CLI login flow in a separate terminal. Install the relevant CLI first and complete its normal browser/device authorization. Reopen **Providers & sign-in...** from the tray menu to change providers later. The catalogue also lists Gemini, GitHub Copilot, Cursor, Windsurf, Perplexity, Grok, DeepSeek, Mistral, OpenRouter, Microsoft Copilot, Amazon Q, Cohere, and Ollama as **Coming soon**. They will only become selectable after a real login and usage adapter is implemented. ClaudeBar does not import browser cookies; API keys are only entered by you (or read from the environment variables above).
+On first launch, choose Claude and/or ChatGPT and use **Sign in** to open the Claude Code or Codex CLI login flow in a separate terminal. Install the relevant CLI first and complete its normal browser/device authorization. Reopen **Providers & sign-in...** from the tray menu to change providers later. The catalogue also lists Gemini, GitHub Copilot, Cursor, Windsurf, Perplexity, Grok, DeepSeek, Mistral, OpenRouter, Microsoft Copilot, Amazon Q, Cohere, and Ollama as **Coming soon**. They will only become selectable after a real login and usage adapter is implemented. ClaudeBar does not import browser cookies. API keys are entered by you or read from the environment variables above. The only other credentials it reads are Cursor's and GitHub Copilot's own local sign-in, read-only and never copied into settings.
 
 ## API-key providers
 
-OpenRouter, DeepSeek and NVIDIA Build use an API key instead of a CLI login. They are off by default. In **Providers & sign-in...**, tick the provider and choose **API key...**; the key is encrypted with Windows DPAPI (tied to your Windows user) in `%APPDATA%\ClaudeBarWin\settings.json`. Alternatively set `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY` or `NVIDIA_API_KEY` in the environment. Use the account row in the flyout to change or remove a key. A provider with only a balance (DeepSeek, NVIDIA) shows values instead of a bar and does not drive the tray percentage.
+OpenRouter, DeepSeek, NVIDIA Build, Gemini, Grok, Mistral, Cohere and GitHub Copilot use a key or token instead of a CLI login. They are off by default. In **Providers & sign-in...**, tick the provider and choose **API key...**; the key is encrypted with Windows DPAPI (tied to your Windows user) in `%APPDATA%\ClaudeBarWin\settings.json`. Alternatively set `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY`, `NVIDIA_API_KEY`, `GEMINI_API_KEY`, `XAI_API_KEY`, `MISTRAL_API_KEY`, `COHERE_API_KEY` or `GH_TOKEN` in the environment. Cursor and Ollama need no key: choose **Connect**. Use the account row in the flyout to change or remove a key. A provider with only a balance (DeepSeek, NVIDIA) shows values instead of a bar and does not drive the tray percentage.
 
 ## Account selection
 
