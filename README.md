@@ -13,7 +13,10 @@ A lightweight Windows system-tray quota viewer for Claude and ChatGPT. Click the
 - Claude session and weekly usage, including Sonnet and Opus weekly windows when available.
 - ChatGPT session and weekly usage, with labels derived from the API's window duration.
 - Subscription labels such as Claude Max 5x and ChatGPT Plus.
-- A 15-provider catalogue with brand marks. Claude and ChatGPT have working sign-in and quota adapters; the other 13 providers are clearly marked **Coming soon** and are not presented as usable integrations yet.
+- A 16-provider catalogue with brand marks. Claude, ChatGPT, OpenRouter, DeepSeek and NVIDIA Build have working adapters; the other 11 providers are marked **Coming soon** because they have no public quota API yet.
+- **OpenRouter**: key spend against its limit (or total credits spent vs purchased), plus daily/weekly/monthly spend. DeepSeek models routed through OpenRouter are counted in that spend.
+- **DeepSeek**: account balance (topped-up and granted) from the official balance endpoint.
+- **NVIDIA Build**: key validity and available models. NVIDIA replaced credits with rate limits (about 40 requests/min) and exposes no usage endpoint, so no percentage is shown.
 - Multiple accounts per provider. Select an account from the flyout, or choose **Sign in to another account...** to launch the provider's normal CLI login in an isolated credential directory. No file picker is used to add an account. Removing an entry only removes it from ClaudeBar; it does not delete the credential directory.
 - English and Romanian UI. The first launch follows the Windows display language; change it from the tray context menu.
 - First-run provider setup lets users enable Claude and/or ChatGPT and launch the supported CLI sign-in flow in a terminal.
@@ -41,7 +44,11 @@ python .\claudebar.py
 
 Use the tray context menu to enable **Start with Windows**. For a quick connectivity check, run `python .\claudebar.py --once` in a terminal.
 
-On first launch, choose Claude and/or ChatGPT and use **Sign in** to open the Claude Code or Codex CLI login flow in a separate terminal. Install the relevant CLI first and complete its normal browser/device authorization. Reopen **Providers & sign-in...** from the tray menu to change providers later. The catalogue also lists Gemini, GitHub Copilot, Cursor, Windsurf, Perplexity, Grok, DeepSeek, Mistral, OpenRouter, Microsoft Copilot, Amazon Q, Cohere, and Ollama as **Coming soon**. They will only become selectable after a real login and usage adapter is implemented. ClaudeBar does not import browser cookies or API keys.
+On first launch, choose Claude and/or ChatGPT and use **Sign in** to open the Claude Code or Codex CLI login flow in a separate terminal. Install the relevant CLI first and complete its normal browser/device authorization. Reopen **Providers & sign-in...** from the tray menu to change providers later. The catalogue also lists Gemini, GitHub Copilot, Cursor, Windsurf, Perplexity, Grok, DeepSeek, Mistral, OpenRouter, Microsoft Copilot, Amazon Q, Cohere, and Ollama as **Coming soon**. They will only become selectable after a real login and usage adapter is implemented. ClaudeBar does not import browser cookies; API keys are only entered by you (or read from the environment variables above).
+
+## API-key providers
+
+OpenRouter, DeepSeek and NVIDIA Build use an API key instead of a CLI login. They are off by default. In **Providers & sign-in...**, tick the provider and choose **API key...**; the key is encrypted with Windows DPAPI (tied to your Windows user) in `%APPDATA%\ClaudeBarWin\settings.json`. Alternatively set `OPENROUTER_API_KEY`, `DEEPSEEK_API_KEY` or `NVIDIA_API_KEY` in the environment. Use the account row in the flyout to change or remove a key. A provider with only a balance (DeepSeek, NVIDIA) shows values instead of a bar and does not drive the tray percentage.
 
 ## Account selection
 
@@ -53,6 +60,7 @@ To sign into another account, use the account picker; ClaudeBar opens `claude au
 
 - Claude quota is fetched from Anthropic's OAuth usage/profile endpoints.
 - ChatGPT quota is fetched from `chatgpt.com/backend-api/wham/usage`, using the local Codex OAuth token.
+- OpenRouter, DeepSeek and NVIDIA keys are sent only to `openrouter.ai`, `api.deepseek.com` and `integrate.api.nvidia.com` respectively.
 - Credentials and usage remain on the local machine apart from requests to those providers.
 - No analytics, telemetry, or cloud sync is included.
 - `.gitignore` excludes local virtual environments, logs, and scratch artifacts. Never commit account credentials, access tokens, or private usage exports.

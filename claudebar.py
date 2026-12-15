@@ -60,7 +60,16 @@ FG, SEC, MUTED = "#ededed", "#a1a1a6", "#85858b"
 TRACK, ACCENT = "#2f2f33", "#d97757"
 OK, WARN, ORANGE, BAD = "#4cc38a", "#d9a441", "#e08a3c", "#e5484d"
 GPT = "#10a37f"
-PROVIDERS = [("claude", "Claude", ACCENT), ("codex", "ChatGPT", GPT)]
+PROVIDERS = [("claude", "Claude", ACCENT), ("codex", "ChatGPT", GPT),
+             ("openrouter", "OpenRouter", "#c8ff00"), ("deepseek", "DeepSeek", "#4d6bfe"),
+             ("nvidia", "NVIDIA Build", "#76b900")]
+# API-key providers: no CLI login; the key is stored per Windows user (DPAPI) or read from an env var.
+API_PROVIDERS = {"openrouter": "OPENROUTER_API_KEY", "deepseek": "DEEPSEEK_API_KEY",
+                 "nvidia": "NVIDIA_API_KEY"}
+OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
+OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
+DEEPSEEK_BALANCE_URL = "https://api.deepseek.com/user/balance"
+NVIDIA_MODELS_URL = "https://integrate.api.nvidia.com/v1/models"
 PROVIDER_CATALOG = [
     ("codex", "ChatGPT", "chatgpt", GPT, True),
     ("claude", "Claude", "claude", ACCENT, True),
@@ -70,9 +79,10 @@ PROVIDER_CATALOG = [
     ("windsurf", "Windsurf", "windsurf", "#53d6a5", False),
     ("perplexity", "Perplexity", "perplexity", "#20b8a9", False),
     ("grok", "Grok", "grok", "#ffffff", False),
-    ("deepseek", "DeepSeek", "deepseek", "#4d6bfe", False),
+    ("deepseek", "DeepSeek", "deepseek", "#4d6bfe", True),
     ("mistral", "Mistral", "mistral", "#fa520f", False),
-    ("openrouter", "OpenRouter", "openrouter", "#c8ff00", False),
+    ("openrouter", "OpenRouter", "openrouter", "#c8ff00", True),
+    ("nvidia", "NVIDIA Build", "nvidia", "#76b900", True),
     ("microsoft-copilot", "Microsoft Copilot", "microsoft-copilot", "#35a8f4", False),
     ("amazon-q", "Amazon Q", "amazon-q", "#ff9900", False),
     ("cohere", "Cohere", "cohere", "#39594d", False),
@@ -102,7 +112,8 @@ def default_lang():
 state = {
     "providers": {key: {"rows": [], "error": None, "plan": "", "account": "", "path": ""}
                   for key, _n, _c in PROVIDERS},
-    "enabled": {key: True for key, _n, _c in PROVIDERS},
+    "enabled": {key: key not in API_PROVIDERS for key, _n, _c in PROVIDERS},
+    "keys": {},
     "accounts": {key: [] for key, _n, _c in PROVIDERS},
     "selected": {key: "" for key, _n, _c in PROVIDERS},
     "labels": {key: {} for key, _n, _c in PROVIDERS},
@@ -134,6 +145,20 @@ STRINGS = {
         "menu.autostart": "Pornește cu Windows", "menu.quit": "Ieșire",
         "menu.lang": "Limbă", "menu.add_account": "Autentifică alt cont...",
         "menu.remove_account": "Elimină contul",
+        "menu.set_key": "Setează cheia API...", "menu.remove_key": "Șterge cheia API",
+        "setup.set_key": "Cheie API...", "setup.key_title": "Cheie API %s",
+        "setup.key_prompt": "Lipește cheia API %s. Se stochează criptat pentru acest utilizator Windows.",
+        "setup.key_saved": "Cheie salvată. Se verifică...",
+        "err_key_missing": "Cheie API lipsă. Setează-o din Provideri sau variabila %s.",
+        "err_key_invalid": "Cheie API respinsă (HTTP %s). Verifică cheia.",
+        "key_none": "Fără cheie API", "key_label": "Cheie API · …%s",
+        "row.credits": "Credite", "row.key_limit": "Limită cheie", "row.today": "Azi",
+        "row.week_spend": "Săptămâna aceasta", "row.month_spend": "Luna aceasta",
+        "row.balance": "Sold", "row.topped_up": "Alimentat", "row.granted": "Acordat",
+        "row.key": "Cheie API", "row.valid": "Validă", "row.models": "Modele disponibile",
+        "row.rate": "Limită", "row.rate_value": "pe cont, fără credit",
+        "row.insufficient": "Sold insuficient", "plan.free_tier": "Nivel gratuit",
+        "plan.left": "%s rămași",
         "menu.providers": "Provideri și autentificare...",
         "setup.title": "Configurare ClaudeBar", "setup.heading": "Bine ai venit la ClaudeBar",
         "setup.description": "Activează un provider disponibil și autentifică-te. Urmează și alte integrări.",
@@ -169,6 +194,20 @@ STRINGS = {
         "menu.autostart": "Start with Windows", "menu.quit": "Quit",
         "menu.lang": "Language", "menu.add_account": "Sign in to another account...",
         "menu.remove_account": "Remove account",
+        "menu.set_key": "Set API key...", "menu.remove_key": "Remove API key",
+        "setup.set_key": "API key...", "setup.key_title": "%s API key",
+        "setup.key_prompt": "Paste your %s API key. It is stored encrypted for this Windows user.",
+        "setup.key_saved": "Key saved. Checking...",
+        "err_key_missing": "No API key. Set it in Providers or the %s variable.",
+        "err_key_invalid": "API key rejected (HTTP %s). Check the key.",
+        "key_none": "No API key", "key_label": "API key · …%s",
+        "row.credits": "Credits", "row.key_limit": "Key limit", "row.today": "Today",
+        "row.week_spend": "This week", "row.month_spend": "This month",
+        "row.balance": "Balance", "row.topped_up": "Topped up", "row.granted": "Granted",
+        "row.key": "API key", "row.valid": "Valid", "row.models": "Models available",
+        "row.rate": "Limit", "row.rate_value": "per account, no credits",
+        "row.insufficient": "Insufficient balance", "plan.free_tier": "Free tier",
+        "plan.left": "%s left",
         "menu.providers": "Providers & sign-in...",
         "setup.title": "ClaudeBar setup", "setup.heading": "Welcome to ClaudeBar",
         "setup.description": "Enable a supported provider and sign in. More provider integrations are on the way.",
@@ -193,6 +232,8 @@ def t(key, *args):
 
 
 def default_path(key):
+    if key in API_PROVIDERS:
+        return "apikey:" + key
     return CRED if key == "claude" else CODEX_AUTH
 
 
@@ -221,7 +262,8 @@ def save_settings():
         with lock:
             data = {"tray": state["tray"], "lang": state["lang"], "enabled": state["enabled"],
                     "accounts": state["accounts"], "selected": state["selected"],
-                    "labels": state["labels"], "setup_complete": state.get("setup_complete", False)}
+                    "labels": state["labels"], "setup_complete": state.get("setup_complete", False),
+                    "keys": state["keys"]}
             os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
             tmp = SETTINGS + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -246,6 +288,8 @@ def init_settings():
     if not state["enabled"].get(state["tray"]):
         state["tray"] = next(k for k in state["providers"] if state["enabled"][k])
     state["setup_complete"] = s.get("setup_complete", False) is True
+    keys = s.get("keys") if isinstance(s.get("keys"), dict) else {}
+    state["keys"] = {k: v for k, v in keys.items() if k in API_PROVIDERS and isinstance(v, str) and v}
     accounts = s.get("accounts") if isinstance(s.get("accounts"), dict) else {}
     selected = s.get("selected") if isinstance(s.get("selected"), dict) else {}
     labels = s.get("labels") if isinstance(s.get("labels"), dict) else {}
@@ -336,6 +380,147 @@ def fetch_codex_usage(path):
     if tokens.get("account_id"):
         headers["ChatGPT-Account-Id"] = tokens["account_id"]
     return http_json(CODEX_USAGE_URL, headers)
+
+
+# ---------------- API-key providers (OpenRouter, DeepSeek, NVIDIA Build) ----------------
+class _Blob(ctypes.Structure):
+    _fields_ = [("cbData", ctypes.wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _dpapi(fn, data):
+    buf = ctypes.create_string_buffer(data, len(data))
+    src = _Blob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    out = _Blob()
+    if not fn(ctypes.byref(src), None, None, None, None, 0, ctypes.byref(out)):
+        raise OSError("DPAPI failed")
+    try:
+        return ctypes.string_at(out.pbData, out.cbData)
+    finally:
+        ctypes.windll.kernel32.LocalFree(out.pbData)
+
+
+def protect(text):
+    import base64
+    return base64.b64encode(_dpapi(ctypes.windll.crypt32.CryptProtectData, text.encode("utf-8"))).decode()
+
+
+def unprotect(blob):
+    import base64
+    return _dpapi(ctypes.windll.crypt32.CryptUnprotectData, base64.b64decode(blob)).decode("utf-8")
+
+
+def get_api_key(key):
+    """Stored (DPAPI-encrypted) key first, then the provider's environment variable."""
+    blob = state["keys"].get(key)
+    if blob:
+        try:
+            return unprotect(blob)
+        except Exception:
+            pass
+    val = (os.environ.get(API_PROVIDERS[key]) or "").strip()
+    if not val:
+        raise KeyError(key)
+    return val
+
+
+def set_api_key(key, value):
+    value = (value or "").strip()
+    with lock:
+        if value:
+            state["keys"][key] = protect(value)
+        else:
+            state["keys"].pop(key, None)
+        reset_provider(key, state["selected"][key])
+    save_settings()
+
+
+def api_headers(key):
+    return {"Authorization": "Bearer " + get_api_key(key), "Accept": "application/json",
+            "User-Agent": "ClaudeBarWin"}
+
+
+def money(v, cur="$"):
+    return "%s%.2f" % (cur, float(v))
+
+
+def text_row(label, value, detail=""):
+    """A row without a percentage bar (balances, status)."""
+    return {"label": ("key", label), "used": None, "left": None, "pace": None, "resets_at": None,
+            "value": value, "detail": detail}
+
+
+def parse_openrouter(key_data, credits_data):
+    """OpenRouter /key (+ optional /credits) -> (rows, plan). Percent rows first so rows[0] drives the tray."""
+    d = (key_data or {}).get("data") or {}
+    rows = []
+    usage = float(d.get("usage") or 0)
+    limit = d.get("limit")
+    credits = ((credits_data or {}).get("data") or {})
+    total, spent = credits.get("total_credits"), credits.get("total_usage")
+    plan = ""
+    if limit:
+        limit = float(limit)
+        rows.append({"label": ("key", "row.key_limit"), "used": min(usage / limit * 100, 100.0),
+                     "left": None, "pace": None, "resets_at": None,
+                     "value": "%s / %s" % (money(usage), money(limit))})
+        plan = t("plan.left", money(max(limit - usage, 0)))
+    elif total:
+        rows.append({"label": ("key", "row.credits"), "used": min(float(spent or 0) / float(total) * 100, 100.0),
+                     "left": None, "pace": None, "resets_at": None,
+                     "value": "%s / %s" % (money(spent or 0), money(total))})
+        plan = t("plan.left", money(max(float(total) - float(spent or 0), 0)))
+    elif d.get("is_free_tier"):
+        plan = t("plan.free_tier")
+    for field, lab in (("usage_daily", "row.today"), ("usage_weekly", "row.week_spend"),
+                       ("usage_monthly", "row.month_spend")):
+        if d.get(field) is not None:
+            rows.append(text_row(lab, money(d[field])))
+    if not rows:
+        rows.append(text_row("row.credits", money(usage)))
+    return rows, plan
+
+
+def parse_deepseek(data):
+    rows = []
+    for info in (data or {}).get("balance_infos") or []:
+        cur = info.get("currency") or ""
+        sym = {"USD": "$", "CNY": "¥"}.get(cur, cur + " ")
+        rows.append(text_row("row.balance", money(info.get("total_balance") or 0, sym),
+                             "%s %s · %s %s" % (t("row.topped_up"), money(info.get("topped_up_balance") or 0, sym),
+                                                t("row.granted"), money(info.get("granted_balance") or 0, sym))))
+    if not rows:
+        rows.append(text_row("row.balance", "—"))
+    if data and data.get("is_available") is False:
+        rows.append(text_row("row.insufficient", "!"))
+    return rows
+
+
+def parse_nvidia(data):
+    models = (data or {}).get("data")
+    rows = [text_row("row.key", t("row.valid"))]
+    if isinstance(models, list):
+        rows.append(text_row("row.models", str(len(models))))
+    rows.append(text_row("row.rate", "~40 / min", t("row.rate_value")))
+    return rows
+
+
+def poll_openrouter(path):
+    key_data = http_json(OPENROUTER_KEY_URL, api_headers("openrouter"))
+    try:
+        credits = http_json(OPENROUTER_CREDITS_URL, api_headers("openrouter"))
+    except Exception:
+        credits = None  # /credits can need a management key; /key alone still works
+    rows, plan = parse_openrouter(key_data, credits)
+    label = ((key_data.get("data") or {}).get("label") or "")
+    return rows, plan, label
+
+
+def poll_deepseek(path):
+    return parse_deepseek(http_json(DEEPSEEK_BALANCE_URL, api_headers("deepseek"))), "", ""
+
+
+def poll_nvidia(path):
+    return parse_nvidia(http_json(NVIDIA_MODELS_URL, api_headers("nvidia"))), t("plan.free_tier"), ""
 
 
 # ---------------- pace (port of CodexBar UsagePace.weekly) ----------------
@@ -552,6 +737,12 @@ def poll_codex(path):
 
 
 def provider_error(key, e):
+    if key in API_PROVIDERS:
+        if isinstance(e, urllib.error.HTTPError):
+            return ("err_key_invalid", e.code) if e.code in (401, 403) else ("err_api", e.code)
+        if isinstance(e, KeyError):
+            return ("err_key_missing", API_PROVIDERS[key])
+        return ("err_conn", type(e).__name__)
     if isinstance(e, urllib.error.HTTPError):
         if key == "codex" and e.code in (401, 403):
             return ("err_codex_token",)
@@ -583,7 +774,8 @@ def refresh():
             result[key] = (None, provider_error(key, e), path)
 
     threads = {key: threading.Thread(target=work, args=(key, fn, paths[key]), daemon=True)
-               for key, fn in (("claude", poll_claude), ("codex", poll_codex)) if key in paths}
+               for key, fn in (("claude", poll_claude), ("codex", poll_codex), ("openrouter", poll_openrouter),
+                               ("deepseek", poll_deepseek), ("nvidia", poll_nvidia)) if key in paths}
     for th in threads.values():
         th.start()
     for th in threads.values():
@@ -614,6 +806,14 @@ def refresh():
 def tray_key():
     """Provider shown in the tray; falls back to any provider that has data."""
     key = state["tray"]
+    def has_pct(k):
+        rows = state["providers"][k]["rows"]
+        return bool(rows) and rows[0]["used"] is not None
+    if state["enabled"][key] and has_pct(key):
+        return key
+    for k, _n, _c in PROVIDERS:
+        if state["enabled"][k] and has_pct(k):
+            return k
     if state["enabled"][key] and state["providers"][key]["rows"]:
         return key
     for k, _n, _c in PROVIDERS:
@@ -628,6 +828,8 @@ def make_icon():
         r0 = p["rows"][0] if p["rows"] else None
         pct = r0["used"] if r0 else None
         stage = r0["pace"]["stage"] if r0 and r0["pace"] else None
+        if r0 and pct is None:
+            pct = None  # balance-only provider: no percentage to show
     # digits only, as large as the tray allows; colour = pace stage
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -651,7 +853,9 @@ def tooltip():
         for key, name, _c in PROVIDERS:
             p = state["providers"][key]
             if p["rows"]:
-                parts.append("%s %.0f%%" % (name, p["rows"][0]["used"]))
+                r0 = p["rows"][0]
+                parts.append("%s %.0f%%" % (name, r0["used"]) if r0["used"] is not None
+                             else "%s %s" % (name, r0.get("value", "")))
             elif p["error"]:
                 parts.append("%s: %s" % (name, t("error")))
         rows = state["providers"][tray_key()]["rows"]
@@ -931,6 +1135,15 @@ class Popup:
     def open_account_menu(self, event, key):
         self.menu_open = True
         menu = tk.Menu(self.win, tearoff=0)
+        if key in API_PROVIDERS:
+            menu.add_command(label="    " + t("menu.set_key"), command=lambda k=key: prompt_api_key(k))
+            menu.add_command(label="    " + t("menu.remove_key"), command=lambda k=key: remove_api_key(k))
+            try:
+                menu.tk_popup(event.x_root, event.y_root + 6)
+            finally:
+                menu.grab_release()
+                self.menu_open = False
+            return
         with lock:
             paths = list(state["accounts"][key])
             selected = state["selected"][key]
@@ -948,6 +1161,18 @@ class Popup:
             self.menu_open = False
 
     def block(self, parent, r, inner, primary, color=ACCENT):
+        if r["used"] is None:
+            f = tk.Frame(parent, bg=PANEL)
+            f.pack(fill="x", pady=(24 if primary else 12, 0))
+            top = tk.Frame(f, bg=PANEL)
+            top.pack(fill="x")
+            tk.Label(top, text=t(r["label"][1]) if isinstance(r["label"], tuple) else row_label(r),
+                     bg=PANEL, fg=SEC, font=(FONT, 9)).pack(side="left")
+            tk.Label(top, text=r.get("value", ""), bg=PANEL, fg=FG,
+                     font=(DISPLAY, 18) if primary else (FONT, 10)).pack(side="right")
+            if r.get("detail"):
+                tk.Label(f, text=r["detail"], bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(anchor="w", pady=(2, 0))
+            return
         p = r["pace"]
         fill = BAD if r["used"] >= 90 else color
         f = tk.Frame(parent, bg=PANEL)
@@ -960,6 +1185,8 @@ class Popup:
         top = tk.Frame(f, bg=PANEL)
         top.pack(fill="x")
         tk.Label(top, text=row_label(r), bg=PANEL, fg=SEC, font=(FONT, 9)).pack(side="left")
+        if r.get("value"):
+            tk.Label(top, text=r["value"], bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="right", padx=(0, 8) if primary else 0)
         if primary:
             tk.Label(top, text=t("resets_in", fmt_td(r["left"])) if r["left"] is not None else "",
                      bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="right")
@@ -1080,6 +1307,11 @@ def shorten(s, n=38):
 
 
 def account_label(key, path):
+    if key in API_PROVIDERS:
+        try:
+            return t("key_label", get_api_key(key)[-4:])
+        except Exception:
+            return t("key_none")
     if not path:
         return ""
     p = state["providers"][key]
@@ -1130,6 +1362,28 @@ def remove_account(key):
     ui_queue.put("redraw")
 
 
+def prompt_api_key(key, parent=None):
+    from tkinter import simpledialog
+    name = next(n for k, n, _c in PROVIDERS if k == key)
+    parent = parent or popup_ref["popup"].root
+    value = simpledialog.askstring(t("setup.key_title", name), t("setup.key_prompt", name),
+                                   show="*", parent=parent)
+    if value is None or not value.strip():
+        return
+    set_api_key(key, value)
+    state["enabled"][key] = True
+    save_settings()
+    ui_queue.put(("status", t("setup.key_saved")))
+    threading.Thread(target=do_refresh, daemon=True).start()
+    ui_queue.put("redraw")
+
+
+def remove_api_key(key):
+    set_api_key(key, "")
+    threading.Thread(target=do_refresh, daemon=True).start()
+    ui_queue.put("redraw")
+
+
 def show_provider_settings(root, initial=False):
     """First-run provider setup and the reusable provider/language settings dialog."""
     from PIL import ImageTk
@@ -1164,8 +1418,12 @@ def show_provider_settings(root, initial=False):
         tk.Checkbutton(row, text=name, variable=var, bg=PANEL, fg=FG,
                        activebackground=PANEL, activeforeground=FG, selectcolor=CARD,
                        font=(FONT, 10)).pack(side="left")
-        button_text = t("setup.signin_claude") if key == "claude" else t("setup.signin_codex")
-        tk.Button(row, text=button_text, command=lambda k=key: launch_provider_login(k),
+        if key in API_PROVIDERS:
+            button_text, action = t("setup.set_key"), (lambda k=key, w=win: prompt_api_key(k, w))
+        else:
+            button_text = t("setup.signin_claude") if key == "claude" else t("setup.signin_codex")
+            action = (lambda k=key: launch_provider_login(k))
+        tk.Button(row, text=button_text, command=action,
                   bg=CARD, fg=FG, activebackground=BORDER, activeforeground=FG,
                   relief="flat", padx=10, pady=4).pack(side="right")
 
@@ -1420,7 +1678,10 @@ def main():
             p = state["providers"][key]
             print("[%s%s]" % (name, " · " + p["plan"] if p["plan"] else ""))
             for r in p["rows"]:
-                print(" ", row_label(r), "%.0f%%" % r["used"], r["pace"], pace_text(r["pace"]))
+                if r["used"] is None:
+                    print(" ", row_label(r), r.get("value", ""), r.get("detail", ""))
+                else:
+                    print(" ", row_label(r), "%.0f%%" % r["used"], r["pace"], pace_text(r["pace"]))
             print(" ", error_text(p["error"]) or "ok")
         return
     shot = "--shot" in sys.argv
