@@ -85,7 +85,7 @@ For a walkthrough in a clean Windows 10/11 virtual machine, see [VM-TEST.md](VM-
 
 ## License
 
-No license has been selected yet. All rights reserved until the project owner chooses one.
+Released under the [MIT License](LICENSE). Copyright (c) 2026 Blu Capital Partners.
 
 ---
 
