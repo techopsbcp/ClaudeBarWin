@@ -986,7 +986,8 @@ class Popup:
             return
         try:
             if not self.pinned and not getattr(self, "menu_open", False) \
-                    and time.time() - self._shown_at > 0.6 and self._should_close(w):
+                    and time.time() - self._shown_at > 0.6 \
+                    and time.time() > getattr(self, "_guard_until", 0.0) and self._should_close(w):
                 self.hide()
                 return
             u = ctypes.windll.user32
@@ -1033,16 +1034,33 @@ class Popup:
         w.geometry("%dx%d+%d+%d" % (self.W, h, self.pos[0], self.pos[1]))
 
     def redraw(self):
-        if self.win is not None:
-            for c in self.win.winfo_children():
+        w = self.win
+        if w is None:
+            return
+        # Rebuild while fully transparent and resize in the same step, so switching tabs never shows a
+        # half-built frame or a flash at the old size. The click guard keeps the flyout from closing
+        # when the clicked widget is destroyed and focus briefly moves.
+        self._guard_until = time.time() + 0.5
+        try:
+            prev = float(w.attributes("-alpha"))
+        except tk.TclError:
+            prev = 1.0
+        w.attributes("-alpha", 0.0)
+        try:
+            for c in w.winfo_children():
                 c.destroy()
             self.build()
             self.place()
+            w.update_idletasks()
+        finally:
+            w.attributes("-alpha", max(prev, 0.0) if prev > 0 else 1.0)
+        if self.win is w and not self.pinned:
+            _grab_foreground(w)
 
     def set_view(self, key):
         if self.view != key:
             self.view = key
-            self.redraw()
+            self.root.after_idle(self.redraw)  # leave the click handler before destroying its widgets
 
     def tab(self, parent, key, name, color, selected, prov, compact=False):
         from PIL import ImageTk
