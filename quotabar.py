@@ -54,6 +54,9 @@ TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 SUMMARY_URL = "https://status.claude.com/api/v2/summary.json"
 POLL_SECONDS = 60
+RATE_LIMIT_BACKOFF = 2.0  # extra seconds on top of Retry-After before a throttled provider is polled again
+_cooldown = {}  # provider key -> time.monotonic() deadline while its API said 429
+_RATE_LIMITED = object()  # refresh() marker: the provider was throttled, not failed
 WINDOWS = [  # key, label key, window minutes (CodexBar: 300 session, 10080 weekly)
     ("five_hour", "session", 300),
     ("seven_day", "week", 10080),
@@ -246,6 +249,7 @@ STRINGS = {
         "expected": "ritm așteptat %d%%", "no_data": "Fără date încă",
         "updated": "Actualizat %s", "error": "eroare",
         "err_api": "Eroare API %s",
+        "err_rate_limit": "Limitat temporar · se reîncearcă",
         "err_claude_auth": "Autentificare lipsă. Rulează: claude auth login --claudeai",
         "err_claude_token": "Autentificare expirată. Rulează: claude auth login --claudeai",
         "err_codex_auth": "Autentificare ChatGPT lipsă. Rulează: codex login",
@@ -305,6 +309,7 @@ STRINGS = {
         "expected": "expected pace %d%%", "no_data": "No data yet",
         "updated": "Updated %s", "error": "error",
         "err_api": "API error %s",
+        "err_rate_limit": "Rate limited · retrying shortly",
         "err_claude_auth": "Not signed in. Run: claude auth login --claudeai",
         "err_claude_token": "Session expired. Run: claude auth login --claudeai",
         "err_codex_auth": "ChatGPT not signed in. Run: codex login",
@@ -563,6 +568,30 @@ def get_token(path, force=False):
     return c["accessToken"]
 
 
+class RateLimited(Exception):
+    """The provider answered HTTP 429; wait retry_after seconds before asking again."""
+
+    def __init__(self, retry_after=60.0):
+        super().__init__("HTTP 429")
+        self.retry_after = retry_after
+
+
+def retry_after_seconds(value, default=60.0):
+    """Seconds from a Retry-After header (delta-seconds or HTTP-date), or the default."""
+    try:
+        return max(1.0, float(str(value).strip()))
+    except (TypeError, ValueError):
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        when = parsedate_to_datetime(str(value))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(1.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except Exception:
+        return default
+
+
 def fetch_usage(path):
     for attempt in (0, 1):
         token = get_token(path, force=attempt == 1)
@@ -571,6 +600,9 @@ def fetch_usage(path):
                                          "anthropic-beta": "oauth-2025-04-20",
                                          "User-Agent": "claude-code/2.0"})
         except urllib.error.HTTPError as e:
+            if e.code == 429:  # rate limited: the caller backs off for Retry-After seconds
+                hdr = e.headers.get("Retry-After") if e.headers else None
+                raise RateLimited(retry_after_seconds(hdr))
             if e.code != 401 or attempt == 1:
                 raise
 
@@ -580,6 +612,23 @@ def fetch_claude_profile(path):
     return http_json(CLAUDE_PROFILE_URL, {"Authorization": "Bearer " + token,
                                           "anthropic-beta": "oauth-2025-04-20",
                                           "User-Agent": "claude-code/2.0"})
+
+
+_PROFILE_CACHE = {}  # credentials path -> (fetched_at, profile)
+PROFILE_TTL = 12 * 3600
+
+
+def cached_claude_profile(path):
+    """The profile (email, plan) rarely changes: cache it so periodic polls only ask for usage."""
+    hit = _PROFILE_CACHE.get(path)
+    if hit is not None and time.time() - hit[0] < PROFILE_TTL:
+        return hit[1]
+    try:
+        profile = fetch_claude_profile(path)
+        _PROFILE_CACHE[path] = (time.time(), profile)
+        return profile
+    except Exception:
+        return hit[1] if hit else None
 
 
 def fetch_codex_usage(path):
@@ -1139,12 +1188,10 @@ def poll_claude(path):
         rows.append({"label": ("key", label), "used": used, "left": left, "pace": pace,
                      "resets_at": parse_ts(w["resets_at"]) if w.get("resets_at") else None})
     email, plan = state["labels"]["claude"].get(path, ""), claude_plan(path)
-    try:
-        profile = fetch_claude_profile(path)
+    profile = cached_claude_profile(path)
+    if profile:
         email = (profile.get("account") or {}).get("email") or email
         plan = plan_from_profile(profile, plan)
-    except Exception:
-        pass
     return rows, plan, email
 
 
@@ -1180,6 +1227,8 @@ def conn_name(e):
 
 
 def provider_error(key, e):
+    if isinstance(e, RateLimited):
+        return ("err_rate_limit",)
     if key == "github-copilot":
         if isinstance(e, KeyError) or (isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404)):
             return ("err_copilot_token",)
@@ -1223,16 +1272,21 @@ def refresh():
     def work(key, fn, path):
         try:
             result[key] = (fn(path), None, path)
+        except RateLimited as e:  # HTTP 429: wait out Retry-After instead of hammering the endpoint
+            _cooldown[key] = time.monotonic() + e.retry_after + RATE_LIMIT_BACKOFF
+            result[key] = (None, _RATE_LIMITED, path)
         except Exception as e:
             result[key] = (None, provider_error(key, e), path)
 
+    now_mono = time.monotonic()
     threads = {key: threading.Thread(target=work, args=(key, fn, paths[key]), daemon=True)
                for key, fn in (("claude", poll_claude), ("codex", poll_codex), ("openrouter", poll_openrouter),
                                ("deepseek", poll_deepseek), ("nvidia", poll_nvidia),
                                ("github-copilot", poll_github_copilot), ("cursor", poll_cursor),
                                ("ollama", poll_ollama), ("gemini", make_key_check("gemini")),
                                ("grok", make_key_check("grok")), ("mistral", make_key_check("mistral")),
-                               ("cohere", make_key_check("cohere"))) if key in paths}
+                               ("cohere", make_key_check("cohere")))
+               if key in paths and _cooldown.get(key, 0) <= now_mono}
     for th in threads.values():
         th.start()
     for th in threads.values():
@@ -1244,7 +1298,13 @@ def refresh():
             p = state["providers"][key]
             if path != state["selected"][key]:
                 continue  # account changed while this request was in flight
+            if err is _RATE_LIMITED:
+                # Cached rows are still the last real numbers: keep them and stay quiet; only a
+                # provider with nothing to show says it is throttled.
+                p["error"] = None if p["rows"] else ("err_rate_limit",)
+                continue
             if err is None:
+                _cooldown.pop(key, None)
                 p["rows"], p["plan"], p["account"] = payload
                 p["path"] = path
                 email = payload[2]
@@ -1255,7 +1315,8 @@ def refresh():
         for key in state["providers"]:
             if not state["enabled"][key]:
                 reset_provider(key, state["selected"][key])
-        state["updated"] = datetime.now()
+        if threads:  # a fully throttled tick did not actually update anything
+            state["updated"] = datetime.now()
     if relabel:
         save_settings()
 

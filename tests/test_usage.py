@@ -1,8 +1,11 @@
+import copy
 import json
 import os
 import sys
 import tempfile
 import unittest
+import urllib.error
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import quotabar as app
@@ -113,9 +116,108 @@ class ApiProviderTests(unittest.TestCase):
             self.assertIn(key, app.state["providers"])
 
 
-def urllib_error(code):
-    import urllib.error
-    return urllib.error.HTTPError("http://x", code, "x", {}, None)
+def urllib_error(code, headers=None):
+    return urllib.error.HTTPError("http://x", code, "x", headers or {}, None)
+
+
+class RateLimitTests(unittest.TestCase):
+    def setUp(self):
+        app._cooldown.clear()
+        app._PROFILE_CACHE.clear()
+
+    def tearDown(self):
+        app._cooldown.clear()
+        app._PROFILE_CACHE.clear()
+
+    def test_retry_after_parses_seconds_and_http_date(self):
+        self.assertEqual(app.retry_after_seconds("108"), 108.0)
+        self.assertEqual(app.retry_after_seconds(None, 60), 60.0)
+        self.assertEqual(app.retry_after_seconds("garbage", 60), 60.0)
+        future = datetime.now(timezone.utc) + timedelta(seconds=90)
+        date = future.strftime("%a, %d %b %Y %H:%M:%S GMT")
+        self.assertGreater(app.retry_after_seconds(date), 60.0)
+
+    def test_fetch_usage_429_becomes_rate_limited_with_retry_after(self):
+        err = urllib_error(429, {"Retry-After": "108"})
+        with patch.object(app, "get_token", return_value="t"), \
+             patch.object(app, "http_json", side_effect=err):
+            with self.assertRaises(app.RateLimited) as ctx:
+                app.fetch_usage("p")
+        self.assertEqual(ctx.exception.retry_after, 108.0)
+        self.assertEqual(app.provider_error("claude", ctx.exception), ("err_rate_limit",))
+
+    def test_other_http_errors_still_surface(self):
+        err = urllib_error(500, {})
+        with patch.object(app, "get_token", return_value="t"), \
+             patch.object(app, "http_json", side_effect=err):
+            with self.assertRaises(urllib.error.HTTPError):
+                app.fetch_usage("p")
+
+    def _only_claude(self, rows):
+        for k in app.state["enabled"]:
+            app.state["enabled"][k] = False
+        app.state["enabled"]["claude"] = True
+        app.state["selected"]["claude"] = "p"
+        app.state["providers"]["claude"].update(
+            {"rows": rows, "plan": "", "account": "", "path": "p", "error": None})
+
+    def test_refresh_honours_cooldown_and_keeps_cached_rows(self):
+        rows = [{"label": ("key", "session"), "used": 14.0, "left": 3000, "pace": None, "resets_at": None}]
+        saved = copy.deepcopy(app.state)
+        try:
+            self._only_claude(rows)
+            calls = []
+
+            def limited(path):
+                calls.append(path)
+                raise app.RateLimited(30)
+
+            with patch.object(app, "poll_claude", side_effect=limited):
+                app.refresh()
+                p = app.state["providers"]["claude"]
+                self.assertEqual(p["rows"], rows)  # stale numbers kept, no scary error
+                self.assertIsNone(p["error"])
+                self.assertEqual(len(calls), 1)
+                app.refresh()  # within Retry-After: no request at all
+                self.assertEqual(len(calls), 1)
+
+            app._cooldown.clear()
+            new_rows = [dict(rows[0], used=20.0)]
+            with patch.object(app, "poll_claude", return_value=(new_rows, "Max 5x", "a@b")):
+                app.refresh()
+                p = app.state["providers"]["claude"]
+                self.assertEqual(p["rows"][0]["used"], 20.0)
+                self.assertEqual(p["plan"], "Max 5x")
+        finally:
+            app.state.clear()
+            app.state.update(saved)
+            app._cooldown.clear()
+
+    def test_rate_limit_without_any_rows_says_so(self):
+        saved = copy.deepcopy(app.state)
+        try:
+            self._only_claude([])
+            with patch.object(app, "poll_claude", side_effect=app.RateLimited(30)):
+                app.refresh()
+            self.assertEqual(app.state["providers"]["claude"]["error"], ("err_rate_limit",))
+        finally:
+            app.state.clear()
+            app.state.update(saved)
+            app._cooldown.clear()
+
+    def test_claude_profile_is_cached_between_polls(self):
+        profile = {"account": {"email": "a@b", "has_claude_max": True},
+                   "organization": {"rate_limit_tier": "default_claude_max_5x"}}
+        usage = {"five_hour": {"utilization": 10, "resets_at": None}}
+        with patch.object(app, "fetch_usage", return_value=usage), \
+             patch.object(app, "fetch_claude_profile", return_value=profile) as fp, \
+             patch.object(app, "claude_plan", return_value=""):
+            app.poll_claude("p")
+            rows, plan, email = app.poll_claude("p")
+        self.assertEqual(fp.call_count, 1)
+        self.assertAlmostEqual(rows[0]["used"], 10.0)
+        self.assertEqual(plan, "Max 5x")
+        self.assertEqual(email, "a@b")
 
 
 class MoreProviderTests(unittest.TestCase):
