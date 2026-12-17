@@ -27,7 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
@@ -780,6 +780,43 @@ def text_row(label, value, detail=""):
             "value": value, "detail": detail}
 
 
+OPENROUTER_RESETS = {"daily": 1440.0, "weekly": 10080.0}
+
+
+def openrouter_reset(data, now=None):
+    """(resets_at, window_minutes) for an OpenRouter key limit that resets, else (None, None).
+    Windows are UTC: daily 00:00, weekly Monday 00:00, monthly on the 1st (docs: /api/v1/key)."""
+    interval = (data.get("limit_reset") or "").strip().lower()
+    if interval not in ("daily", "weekly", "monthly"):
+        return None, None
+    now = now or datetime.now(timezone.utc)
+    resets_at = None
+    for b in [data.get("effective_budget")] + list(data.get("budgets") or []):
+        if not isinstance(b, dict) or b.get("scope") != "key_limit" or not b.get("resets_at"):
+            continue
+        try:
+            resets_at = parse_ts(b["resets_at"])
+            break
+        except Exception:
+            pass
+    if resets_at is None:
+        day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        if interval == "daily":
+            resets_at = day + timedelta(days=1)
+        elif interval == "weekly":
+            resets_at = day + timedelta(days=(7 - day.weekday()) or 7)
+        else:
+            y, m = (day.year + (day.month // 12), day.month % 12 + 1)
+            resets_at = day.replace(year=y, month=m, day=1)
+    if interval == "monthly":
+        start = resets_at.replace(year=resets_at.year - (1 if resets_at.month == 1 else 0),
+                                  month=12 if resets_at.month == 1 else resets_at.month - 1)
+        minutes = (resets_at - start).total_seconds() / 60.0
+    else:
+        minutes = OPENROUTER_RESETS[interval]
+    return resets_at, minutes
+
+
 def parse_openrouter(key_data, credits_data):
     """OpenRouter /key (+ optional /credits) -> (rows, plan). Percent rows first so rows[0] drives the tray."""
     d = (key_data or {}).get("data") or {}
@@ -791,10 +828,21 @@ def parse_openrouter(key_data, credits_data):
     plan = ""
     if limit:
         limit = float(limit)
-        rows.append({"label": ("key", "row.key_limit"), "used": min(usage / limit * 100, 100.0),
-                     "left": None, "pace": None, "resets_at": None,
-                     "value": "%s / %s" % (money(usage), money(limit))})
-        plan = t("plan.left", money(max(limit - usage, 0)))
+        now = datetime.now(timezone.utc)
+        resets_at, window_minutes = openrouter_reset(d, now)
+        remaining_amount = max(limit - usage, 0.0)
+        spent_amount = min(usage, limit)
+        if resets_at is not None and d.get("limit_remaining") is not None:
+            # With a reset window, `usage` is all-time; the cap counts only this window's spend.
+            remaining_amount = max(float(d["limit_remaining"]), 0.0)
+            spent_amount = max(limit - remaining_amount, 0.0)
+        used = min(spent_amount / limit * 100, 100.0)
+        left = max((resets_at - now).total_seconds(), 0.0) if resets_at else None
+        pace = compute_pace(used, left, window_minutes) if left else None
+        rows.append({"label": ("key", "row.key_limit"), "used": used, "left": left, "pace": pace,
+                     "resets_at": resets_at,
+                     "value": "%s / %s" % (money(spent_amount), money(limit))})
+        plan = t("plan.left", money(remaining_amount))
     elif total:
         rows.append({"label": ("key", "row.credits"), "used": min(float(spent or 0) / float(total) * 100, 100.0),
                      "left": None, "pace": None, "resets_at": None,

@@ -89,6 +89,36 @@ class ApiProviderTests(unittest.TestCase):
         rows, plan = app.parse_openrouter({"data": {"usage": 0, "limit": None, "is_free_tier": True}}, None)
         self.assertIsNone(rows[0]["used"])
 
+    def test_openrouter_all_time_limit_has_no_pace(self):
+        key = {"data": {"usage": 5.0, "limit": 10, "limit_reset": None, "limit_remaining": 5.0}}
+        rows, _plan = app.parse_openrouter(key, None)
+        self.assertIsNone(rows[0]["pace"])
+        self.assertIsNone(rows[0]["resets_at"])
+        self.assertIsNone(rows[0]["left"])
+
+    def test_openrouter_reset_windows_are_utc(self):
+        now = datetime(2026, 12, 17, 9, 0, tzinfo=timezone.utc)  # a Thursday
+        self.assertEqual(app.openrouter_reset({"limit_reset": "daily"}, now),
+                         (datetime(2026, 12, 18, 0, 0, tzinfo=timezone.utc), 1440.0))
+        self.assertEqual(app.openrouter_reset({"limit_reset": "weekly"}, now),
+                         (datetime(2026, 12, 21, 0, 0, tzinfo=timezone.utc), 10080.0))
+        self.assertEqual(app.openrouter_reset({"limit_reset": "monthly"}, now),
+                         (datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc), 31 * 1440.0))
+
+    def test_openrouter_windowed_limit_uses_window_spend_for_pace(self):
+        now = datetime.now(timezone.utc)
+        reset = now + timedelta(days=15)
+        key = {"data": {"usage": 80.0, "limit": 100.0, "limit_reset": "monthly", "limit_remaining": 74.5,
+                        "budgets": [{"scope": "key_limit", "limit_usd": 100.0, "spend_usd": 25.5,
+                                     "remaining_usd": 74.5, "reset_interval": "monthly",
+                                     "resets_at": reset.isoformat()}]}}
+        rows, plan = app.parse_openrouter(key, None)
+        self.assertAlmostEqual(rows[0]["used"], 25.5)
+        self.assertEqual(rows[0]["value"], "$25.50 / $100.00")
+        self.assertEqual(plan, "$74.50 left")
+        self.assertIsNotNone(rows[0]["pace"])
+        self.assertEqual(rows[0]["resets_at"], reset)
+
     def test_deepseek_balance(self):
         data = {"is_available": True, "balance_infos": [
             {"currency": "USD", "total_balance": "12.50", "granted_balance": "2.50", "topped_up_balance": "10.00"}]}
